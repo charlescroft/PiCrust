@@ -516,11 +516,12 @@ impl ChatPanel {
                                 remapped_rows.insert(*new_id, entry);
                             }
                         }
+                        let tail_changed = cached.tail_sig != tail_sig;
                         self.row_cache = remapped_rows;
                         self.cached_msg_ids = msg_ids;
                         self.cached_turns = cached.turns;
                         self.last_message_count = new_count;
-                        self.last_tail_sig = cached.tail_sig;
+                        self.last_tail_sig = tail_sig;
                         self.scroller.update(cx, |s, cx| {
                             s.list_state = cached.list_state;
                             let count = s.list_state.item_count();
@@ -532,6 +533,11 @@ impl ChatPanel {
                             s.last_scroll_key_cell.set((is_scrolled, s.visible_top_ix));
                             if cached.font_size != font_sz {
                                 s.remeasure(cx);
+                            } else if tail_changed && count > 0 {
+                                let _ = s.remeasure_items(count - 1..count, cx);
+                                if !is_scrolled {
+                                    s.scroll_to_end(cx);
+                                }
                             } else {
                                 cx.notify();
                             }

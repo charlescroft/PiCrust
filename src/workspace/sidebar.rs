@@ -308,6 +308,7 @@ pub fn render_sidebar(
 
     let chats_header = h_flex()
         .id("chats-section-hdr")
+        .flex_shrink_0()
         .w_full()
         .h(px(30.))
         .px_2p5()
@@ -455,6 +456,7 @@ pub fn render_sidebar(
 
     let projects_header = h_flex()
         .id("projects-section-hdr")
+        .flex_shrink_0()
         .w_full()
         .h(px(30.))
         .px_2p5()
@@ -897,6 +899,7 @@ fn build_nav_row(
 ) -> AnyElement {
     h_flex()
         .id(id)
+        .flex_shrink_0()
         .w_full()
         .h(px(30.))
         .px_2p5()

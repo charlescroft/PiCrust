@@ -6,6 +6,7 @@ use crate::client::workspace_extras::{
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::TextView;
@@ -15,9 +16,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, px,
+    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use std::path::PathBuf;
 
@@ -30,6 +31,9 @@ pub struct NotesModal {
     title_input: Entity<InputState>,
     body_input: Entity<TextareaState>,
     last_cwd: PathBuf,
+    modal_width: f32,
+    modal_height: f32,
+    resizing: Option<(f32, f32, f32, f32)>,
 }
 
 impl NotesModal {
@@ -53,6 +57,9 @@ impl NotesModal {
             title_input,
             body_input,
             last_cwd,
+            modal_width: 760.0,
+            modal_height: 520.0,
+            resizing: None,
         };
         this.reload_list(window, cx);
         this
@@ -221,6 +228,14 @@ impl Render for NotesModal {
             })
             .unwrap_or_default();
 
+        let win_bounds = window.viewport_size();
+        let max_w = (f32::from(win_bounds.width) - 48.0).max(560.0);
+        let max_h = (f32::from(win_bounds.height) - 48.0).max(380.0);
+        let cur_w = self.modal_width.clamp(560.0, max_w);
+        let cur_h = self.modal_height.clamp(380.0, max_h);
+        let editor_h = (cur_h - 190.0).max(200.0);
+        let body_md_for_copy = body_md.clone();
+
         div()
             .id("notes-modal-overlay")
             .absolute()
@@ -230,6 +245,38 @@ impl Render for NotesModal {
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if let Some((start_x, start_y, start_w, start_h)) = this.resizing {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.resizing = None;
+                        cx.notify();
+                        return;
+                    }
+                    let dx = f32::from(ev.position.x) - start_x;
+                    let dy = f32::from(ev.position.y) - start_y;
+                    this.modal_width = (start_w + dx * 2.0).clamp(560.0, max_w);
+                    this.modal_height = (start_h + dy * 2.0).clamp(380.0, max_h);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.resizing.is_some() {
+                        this.resizing = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.resizing.is_some() {
+                        this.resizing = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 cx.stop_propagation();
                 app_close.update(cx, |s, cx| s.close_notes_modal(cx));
@@ -237,8 +284,9 @@ impl Render for NotesModal {
             .child(
                 v_flex()
                     .id("notes-modal-card")
-                    .w(px(760.))
-                    .h(px(520.))
+                    .relative()
+                    .w(px(cur_w))
+                    .h(px(cur_h))
                     .rounded_lg()
                     .border_1()
                     .border_color(cx.theme().border)
@@ -473,9 +521,32 @@ impl Render for NotesModal {
                                             .min_h_0()
                                             .overflow_y_scroll()
                                             .p_3()
+                                            .context_menu(move |menu, _, _| {
+                                                let copy_text = body_md_for_copy.clone();
+                                                let has_copy = !copy_text.trim().is_empty();
+                                                menu.item(
+                                                    PopupMenuItem::new(tr(locale, "chat.copy"))
+                                                        .icon(IconName::Copy)
+                                                        .disabled(!has_copy)
+                                                        .on_click(move |_, window, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    copy_text.clone(),
+                                                                ),
+                                                            );
+                                                            window.push_notification(
+                                                                Notification::success(tr(
+                                                                    locale,
+                                                                    "common.copied",
+                                                                )),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                )
+                                            })
                                             .child(if self.edit_mode {
                                                 Textarea::new(&self.body_input)
-                                                    .h(px(330.))
+                                                    .h(px(editor_h))
                                                     .into_any_element()
                                             } else if body_md.trim().is_empty() {
                                                 div()
@@ -550,6 +621,29 @@ impl Render for NotesModal {
                                                 this.insert_reference(window, cx);
                                             })),
                                     ),
+                            ),
+                    )
+                    // Bottom-right resize grip
+                    .child(
+                        div()
+                            .id("notes-modal-resize-grip")
+                            .absolute()
+                            .right_0()
+                            .bottom_0()
+                            .w(px(14.))
+                            .h(px(14.))
+                            .cursor_nwse_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    this.resizing = Some((
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        cur_w,
+                                        cur_h,
+                                    ));
+                                    cx.stop_propagation();
+                                }),
                             ),
                     ),
             )

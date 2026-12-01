@@ -725,6 +725,7 @@ impl AppState {
                     provider_name: Some(prov_name.clone()),
                     reasoning: cm.reasoning,
                     context_window: cm.context_window,
+                    max_input_tokens: cm.max_input_tokens,
                     enabled: Some(is_enabled),
                     thinking_levels: levels,
                     thinking_level_map: cm
@@ -793,6 +794,7 @@ impl AppState {
                     provider_name: Some(preset.name.to_string()),
                     reasoning: seed.reasoning,
                     context_window: Some(seed.context_window),
+                    max_input_tokens: None,
                     enabled: Some(is_enabled),
                     thinking_levels: if seed.reasoning {
                         vec![
@@ -1570,7 +1572,7 @@ impl AppState {
         if let Some(win) = self
             .selected_model
             .as_ref()
-            .and_then(|m| m.context_window)
+            .and_then(|m| m.effective_input_limit())
             .or(self.stats.context_window)
             .filter(|&w| w > 0)
         {
@@ -1588,7 +1590,7 @@ impl AppState {
         if let Some(cw) = self
             .selected_model
             .as_ref()
-            .and_then(|m| m.context_window)
+            .and_then(|m| m.effective_input_limit())
             .filter(|&w| w > 0)
         {
             self.stats.context_window = Some(cw);
@@ -2800,7 +2802,16 @@ impl AppState {
                 self.selected_model = None;
             }
         }
-        if !self.has_user_selected_model {
+        if let Some(cur) = self.selected_model.clone() {
+            if let Some(refreshed) = self
+                .models
+                .iter()
+                .find(|m| m.provider == cur.provider && m.id == cur.id)
+                .cloned()
+            {
+                self.selected_model = Some(refreshed);
+            }
+        } else if !self.has_user_selected_model {
             let chat_prefs = crate::app_settings::load_app_settings().chat;
             let cwd_key = self.active_cwd.to_string_lossy().into_owned();
             let ws_saved = chat_prefs.workspace_models.get(&cwd_key).cloned();
@@ -2821,15 +2832,6 @@ impl AppState {
                 {
                     self.selected_model = Some(found);
                 }
-            }
-        } else if let Some(cur) = self.selected_model.clone() {
-            if let Some(refreshed) = self
-                .models
-                .iter()
-                .find(|m| m.provider == cur.provider && m.id == cur.id)
-                .cloned()
-            {
-                self.selected_model = Some(refreshed);
             }
         }
         if let Some(def) = val.get("defaultModel") {
@@ -2876,6 +2878,10 @@ impl AppState {
                 .find(|p| p.id == model.provider)
                 .and_then(|p| p.models.iter().find(|m| m.id == model.id));
             let Some(declared) = declared else { continue };
+            if model.max_input_tokens != declared.max_input_tokens {
+                model.max_input_tokens = declared.max_input_tokens;
+                changed = true;
+            }
             // Hide only when the model is explicitly declared non-reasoning; a
             // missing flag (deepseek's entries) keeps the ladder visible.
             let wants_reasoning = should_offer_thinking_ladder(declared);
@@ -3270,6 +3276,7 @@ impl AppState {
     pub fn apply_models_config_response(&mut self, val: &Value) {
         let root = val.get("config").unwrap_or(val);
         self.configured_providers_raw = root.clone();
+        let local_cfg = crate::client::local_store::read_models_config_local();
         let mut out = Vec::new();
         if let Some(provs) = root.get("providers").and_then(Value::as_object) {
             for (pid, pval) in provs {
@@ -3282,11 +3289,25 @@ impl AppState {
                     .and_then(Value::as_str)
                     .map(String::from);
                 let api = pval.get("api").and_then(Value::as_str).map(String::from);
+                let has_local_key = local_cfg
+                    .get("providers")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(pid))
+                    .and_then(|p| p.get("apiKey"))
+                    .and_then(Value::as_str)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
                 let has_api_key = pval
                     .get("apiKey")
                     .and_then(Value::as_str)
                     .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || has_local_key
+                    || crate::client::resolve_provider_key(pval, pid).is_some();
+                let supports_developer_role = pval
+                    .get("compat")
+                    .and_then(|c| c.get("supportsDeveloperRole"))
+                    .and_then(Value::as_bool);
                 let mut models = Vec::new();
                 if let Some(arr) = pval.get("models").and_then(Value::as_array) {
                     for m in arr {
@@ -3296,6 +3317,7 @@ impl AppState {
                         }
                         let name = m.get("name").and_then(Value::as_str).map(String::from);
                         let context_window = m.get("contextWindow").and_then(Value::as_u64);
+                        let max_input_tokens = m.get("maxInput").and_then(Value::as_u64);
                         let max_tokens = m.get("maxTokens").and_then(Value::as_u64);
                         let input = m
                             .get("input")
@@ -3318,6 +3340,7 @@ impl AppState {
                             id,
                             name,
                             context_window,
+                            max_input_tokens,
                             max_tokens,
                             input,
                             reasoning,
@@ -3332,6 +3355,7 @@ impl AppState {
                     base_url,
                     api,
                     has_api_key,
+                    supports_developer_role,
                     models,
                 });
             }
@@ -3515,6 +3539,7 @@ impl AppState {
     }
 
     /// Rewrites one provider's editable fields in `models.json` (id stays the key).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_configured_provider(
         &mut self,
         provider_id: String,
@@ -3522,6 +3547,7 @@ impl AppState {
         base_url: String,
         api: String,
         api_key: String,
+        supports_developer_role: Option<bool>,
         cx: &mut Context<Self>,
     ) {
         let mut config = if self.configured_providers_raw.is_object() {
@@ -3537,7 +3563,7 @@ impl AppState {
         {
             if display_name.trim().is_empty() {
                 entry.remove("name");
-            } else {
+            } else if display_name.trim() != provider_id || entry.contains_key("name") {
                 entry.insert("name".to_string(), json!(display_name.trim()));
             }
             if base_url.trim().is_empty() {
@@ -3552,6 +3578,19 @@ impl AppState {
                 entry.remove("apiKey");
             } else {
                 entry.insert("apiKey".to_string(), json!(api_key.trim()));
+            }
+            if api.trim() == "openai-completions" {
+                if let Some(val) = supports_developer_role {
+                    let compat_entry = entry
+                        .entry("compat".to_string())
+                        .or_insert_with(|| json!({}));
+                    if !compat_entry.is_object() {
+                        *compat_entry = json!({});
+                    }
+                    if let Some(compat_obj) = compat_entry.as_object_mut() {
+                        compat_obj.insert("supportsDeveloperRole".to_string(), json!(val));
+                    }
+                }
             }
         }
         self.discover_error = None;
@@ -3585,28 +3624,44 @@ impl AppState {
         } else {
             json!({ "providers": {} })
         };
-        let mut obj = serde_json::Map::new();
-        obj.insert("id".to_string(), json!(model.id));
-        if let Some(name) = model.name.filter(|s| !s.trim().is_empty()) {
-            obj.insert("name".to_string(), json!(name));
-        }
-        if let Some(cw) = model.context_window {
-            obj.insert("contextWindow".to_string(), json!(cw));
-        }
-        if let Some(mt) = model.max_tokens {
-            obj.insert("maxTokens".to_string(), json!(mt));
-        }
-        if !model.input.is_empty() {
-            obj.insert("input".to_string(), json!(model.input));
-        }
-        obj.insert("reasoning".to_string(), json!(model.reasoning));
-
         if let Some(arr) = config
             .get_mut("providers")
             .and_then(|p| p.get_mut(&provider_id))
             .and_then(|p| p.get_mut("models"))
             .and_then(Value::as_array_mut)
         {
+            let existing = arr
+                .iter()
+                .find(|m| m.get("id").and_then(Value::as_str) == Some(old_model_id.as_str()))
+                .and_then(Value::as_object)
+                .cloned();
+            let mut obj = existing.unwrap_or_default();
+            obj.insert("id".to_string(), json!(model.id));
+            if let Some(name) = model.name.filter(|s| !s.trim().is_empty()) {
+                obj.insert("name".to_string(), json!(name));
+            } else {
+                obj.remove("name");
+            }
+            if let Some(cw) = model.context_window {
+                obj.insert("contextWindow".to_string(), json!(cw));
+            } else {
+                obj.remove("contextWindow");
+            }
+            if let Some(mi) = model.max_input_tokens {
+                obj.insert("maxInput".to_string(), json!(mi));
+            } else {
+                obj.remove("maxInput");
+            }
+            if let Some(mt) = model.max_tokens {
+                obj.insert("maxTokens".to_string(), json!(mt));
+            } else {
+                obj.remove("maxTokens");
+            }
+            if !model.input.is_empty() {
+                obj.insert("input".to_string(), json!(model.input));
+            }
+            obj.insert("reasoning".to_string(), json!(model.reasoning));
+
             if let Some(slot) = arr
                 .iter_mut()
                 .find(|m| m.get("id").and_then(Value::as_str) == Some(old_model_id.as_str()))
@@ -3843,6 +3898,9 @@ impl AppState {
                         if let Some(cw) = model.context_window {
                             obj.insert("contextWindow".to_string(), json!(cw));
                         }
+                        if let Some(mi) = model.max_input_tokens {
+                            obj.insert("maxInput".to_string(), json!(mi));
+                        }
                         if let Some(mt) = model.max_tokens {
                             obj.insert("maxTokens".to_string(), json!(mt));
                         }
@@ -3906,6 +3964,9 @@ impl AppState {
         }
         if let Some(cw) = model.context_window {
             obj.insert("contextWindow".to_string(), json!(cw));
+        }
+        if let Some(mi) = model.max_input_tokens {
+            obj.insert("maxInput".to_string(), json!(mi));
         }
         if let Some(mt) = model.max_tokens {
             obj.insert("maxTokens".to_string(), json!(mt));
@@ -4019,6 +4080,7 @@ impl AppState {
                             let Some(mid) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
                             let name = item.get("name").and_then(Value::as_str).map(String::from);
                             let context_window = item.get("contextWindow").and_then(Value::as_u64);
+                            let max_input_tokens = item.get("maxInput").and_then(Value::as_u64);
                             let max_tokens = item.get("maxTokens").and_then(Value::as_u64);
                             let reasoning = item.get("reasoning").and_then(Value::as_bool).unwrap_or(false);
                             let input = item.get("input").and_then(Value::as_array).map(|arr| {
@@ -4028,6 +4090,7 @@ impl AppState {
                                 id: mid.to_string(),
                                 name,
                                 context_window,
+                                max_input_tokens,
                                 max_tokens,
                                 input,
                                 reasoning,
@@ -4846,7 +4909,12 @@ impl AppState {
                 let win = cu.get("contextWindow").and_then(Value::as_u64);
                 let tok = cu.get("tokens").and_then(Value::as_u64);
                 let pct = cu.get("percent").and_then(Value::as_f64).map(|p| p as f32);
-                if let Some(w) = win {
+                let effective_win = self
+                    .selected_model
+                    .as_ref()
+                    .and_then(|m| m.effective_input_limit())
+                    .or(win);
+                if let Some(w) = effective_win {
                     self.stats.context_window = Some(w);
                 }
                 // Some providers (e.g. agy-link) report `usage.totalTokens` without `cacheRead`,
@@ -5556,6 +5624,7 @@ impl AppState {
                     if restored_local_model {
                         if let Some(ref local_m) = prev_selected {
                             this.selected_model = Some(local_m.clone());
+                            this.clamp_thinking_level_to_model();
                             this.sync_stats_context_window();
                         }
                     }
@@ -5945,7 +6014,14 @@ impl AppState {
                             last.content = snap_text;
                         }
                         if !snap_thinking.is_empty() {
-                            last.thinking = SharedString::from(snap_thinking);
+                            if last.thinking.is_empty() {
+                                last.thinking = SharedString::from(snap_thinking);
+                            } else if !last.thinking.as_ref().ends_with(&snap_thinking) {
+                                let mut combined = last.thinking.to_string();
+                                combined.push('\n');
+                                combined.push_str(&snap_thinking);
+                                last.thinking = SharedString::from(combined);
+                            }
                         }
                         if !snap_steps.is_empty() && last.process_steps.is_empty() {
                             last.process_steps = snap_steps;
@@ -6071,6 +6147,7 @@ impl AppState {
                                 .as_ref()
                                 .and_then(|ev| ev.get("content"))
                                 .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
                             {
                                 if let Some(ProcessStep::Thinking(prev_t)) =
                                     last.process_steps.last_mut()
@@ -9004,6 +9081,7 @@ mod thinking_enrichment_tests {
             id: "m".into(),
             name: None,
             context_window: None,
+            max_input_tokens: None,
             max_tokens: None,
             input: vec![],
             reasoning,
