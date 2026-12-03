@@ -2396,144 +2396,163 @@ pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, 
         (SharedString::from("10"), SharedString::from("10")),
     ];
 
-    let app_s1 = app_state.clone();
-    let app_s2 = app_state.clone();
-    let app_s3 = app_state.clone();
-    let app_s4 = app_state.clone();
-    let app_s5 = app_state.clone();
-    let app_s6 = app_state.clone();
+    let mut agy_plugins_group = SettingGroup::new()
+        .title("AGY Plugins")
+        .item({
+            let app_inst = app_state.clone();
+            SettingItem::new(
+                "Install AGY Plugin",
+                SettingField::render(move |_, window, cx| {
+                    let is_busy = app_inst.read(cx).agy_link_loading;
+                    let input_state = window.use_keyed_state(
+                        SharedString::from("agy-plugin-install-input"),
+                        cx,
+                        |window, cx| {
+                            cx.new(|cx| {
+                                InputState::new(window, cx)
+                                    .placeholder("Git URL or local plugin directory…")
+                            })
+                        },
+                    );
+                    let inp_entity = input_state.read(cx).clone();
+                    let inp_for_btn = inp_entity.clone();
+                    let app_for_btn = app_inst.clone();
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Input::new(&inp_entity).small().w(px(220.)))
+                        .child(
+                            Button::new("agy-plugin-install-btn")
+                                .primary()
+                                .small()
+                                .h(px(26.))
+                                .icon(IconName::Plus)
+                                .label("Install")
+                                .loading(is_busy)
+                                .disabled(is_busy)
+                                .on_click(move |_, window, cx| {
+                                    let val = inp_for_btn.read(cx).value().trim().to_string();
+                                    if val.is_empty() {
+                                        return;
+                                    }
+                                    app_for_btn.update(cx, |s, cx| {
+                                        if s.agy_link_loading {
+                                            return;
+                                        }
+                                        s.send_agy_command(format!("/agy plugin install {val}"), cx);
+                                    });
+                                    inp_for_btn.update(cx, |st, cx| st.set_value("", window, cx));
+                                }),
+                        )
+                }),
+            )
+            .description("Install an AGY plugin from a Git repository URL or local directory containing plugin.json.")
+        });
 
-    let agy_tools_group = SettingGroup::new()
-        .title("agy-tools")
-        .item(
+    let all_agy_plugins = agy_state
+        .as_ref()
+        .map(|s| s.settings.plugins.clone())
+        .unwrap_or_default();
+
+    if all_agy_plugins.is_empty() {
+        agy_plugins_group = agy_plugins_group.item(
             SettingItem::new(
-                "CodeMode",
-                SettingField::render(move |_, _, cx| {
-                    let st = app_s1.read(cx);
-                    let checked = st
-                        .agy_link_state
-                        .as_ref()
-                        .map(|s| s.settings.agy_plugins_enabled.contains(&"agy-codemode".to_string()))
-                        .unwrap_or(false);
-                    let is_busy = st.agy_link_loading;
-                    let app = app_s2.clone();
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .when(is_busy, |el| {
-                            el.child(
-                                Spinner::new()
-                                    .xsmall()
-                                    .icon(Icon::new(crate::icons::LoaderCircleIcon)),
-                            )
-                        })
-                        .child(
-                            Switch::new("agy-plugin-codemode")
-                                .checked(checked)
-                                .disabled(is_busy)
-                                .on_click(move |val: &bool, _, cx| {
-                                    let val = *val;
-                                    app.update(cx, |s, cx| {
-                                        if s.agy_link_loading {
-                                            return;
-                                        }
-                                        s.send_agy_command(
-                                            format!("/agy plugin {} agy-codemode", if val { "enable" } else { "disable" }),
-                                            cx,
-                                        );
-                                    });
-                                }),
-                        )
+                "No AGY plugins reported",
+                SettingField::render(|_, _, cx| {
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Waiting for pi-agy-link…")
                 }),
             )
-            .description("Enable AGY codemode plugin"),
-        )
-        .item(
-            SettingItem::new(
-                "Output Guard",
-                SettingField::render(move |_, _, cx| {
-                    let st = app_s3.read(cx);
-                    let checked = st
-                        .agy_link_state
-                        .as_ref()
-                        .map(|s| s.settings.agy_plugins_enabled.contains(&"agy-output-guard".to_string()))
-                        .unwrap_or(false);
-                    let is_busy = st.agy_link_loading;
-                    let app = app_s4.clone();
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .when(is_busy, |el| {
-                            el.child(
-                                Spinner::new()
-                                    .xsmall()
-                                    .icon(Icon::new(crate::icons::LoaderCircleIcon)),
-                            )
-                        })
-                        .child(
-                            Switch::new("agy-plugin-output-guard")
-                                .checked(checked)
-                                .disabled(is_busy)
-                                .on_click(move |val: &bool, _, cx| {
-                                    let val = *val;
-                                    app.update(cx, |s, cx| {
-                                        if s.agy_link_loading {
-                                            return;
-                                        }
-                                        s.send_agy_command(
-                                            format!("/agy plugin {} agy-output-guard", if val { "enable" } else { "disable" }),
-                                            cx,
-                                        );
-                                    });
-                                }),
-                        )
-                }),
-            )
-            .description("Enable AGY output guard plugin"),
-        )
-        .item(
-            SettingItem::new(
-                "Rehydrate",
-                SettingField::render(move |_, _, cx| {
-                    let st = app_s5.read(cx);
-                    let checked = st
-                        .agy_link_state
-                        .as_ref()
-                        .map(|s| s.settings.agy_plugins_enabled.contains(&"agy-rehydrate".to_string()))
-                        .unwrap_or(false);
-                    let is_busy = st.agy_link_loading;
-                    let app = app_s6.clone();
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .when(is_busy, |el| {
-                            el.child(
-                                Spinner::new()
-                                    .xsmall()
-                                    .icon(Icon::new(crate::icons::LoaderCircleIcon)),
-                            )
-                        })
-                        .child(
-                            Switch::new("agy-plugin-rehydrate")
-                                .checked(checked)
-                                .disabled(is_busy)
-                                .on_click(move |val: &bool, _, cx| {
-                                    let val = *val;
-                                    app.update(cx, |s, cx| {
-                                        if s.agy_link_loading {
-                                            return;
-                                        }
-                                        s.send_agy_command(
-                                            format!("/agy plugin {} agy-rehydrate", if val { "enable" } else { "disable" }),
-                                            cx,
-                                        );
-                                    });
-                                }),
-                        )
-                }),
-            )
-            .description("Enable AGY rehydrate plugin"),
+            .description("Connect to pi-agy-link to manage bundled, GitHub, and locally installed AGY plugins."),
         );
+    } else {
+        for (idx, plugin) in all_agy_plugins.into_iter().enumerate() {
+            let pname = plugin.name.clone();
+            let display = plugin
+                .display_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| plugin.name.clone());
+            let source_tag = match plugin.source.as_deref() {
+                Some("bundled") => "Bundled",
+                Some("github") => "GitHub",
+                Some("external") => "Local",
+                _ => "Plugin",
+            };
+            let is_external = plugin.source.as_deref() == Some("external");
+            let is_installed = plugin.installed || plugin.enabled;
+            let desc = if plugin.description.trim().is_empty() {
+                format!("[{source_tag}] {}", plugin.name)
+            } else {
+                format!("[{source_tag}] {}", plugin.description)
+            };
+            let app_btn = app_state.clone();
+            agy_plugins_group = agy_plugins_group.item(
+                SettingItem::new(
+                    SharedString::from(display),
+                    SettingField::render(move |_, _, cx| {
+                        let is_busy = app_btn.read(cx).agy_link_loading;
+                        let app_click = app_btn.clone();
+                        let target_name = pname.clone();
+                        let status_badge = if is_installed {
+                            Tag::success()
+                                .xsmall()
+                                .child(if plugin.enabled { "Installed" } else { "Disabled" })
+                                .into_any_element()
+                        } else {
+                            Tag::secondary().xsmall().child("Not Installed").into_any_element()
+                        };
+                        let action_btn = if is_installed {
+                            Button::new(("agy-plugin-uninstall", idx))
+                                .danger()
+                                .outline()
+                                .small()
+                                .h(px(26.))
+                                .label("Uninstall")
+                                .disabled(is_busy)
+                                .on_click(move |_, _, cx| {
+                                    let n = target_name.clone();
+                                    app_click.update(cx, |s, cx| {
+                                        if s.agy_link_loading {
+                                            return;
+                                        }
+                                        s.send_agy_command(format!("/agy plugin disable {n}"), cx);
+                                    });
+                                })
+                                .into_any_element()
+                        } else if !is_external {
+                            Button::new(("agy-plugin-install", idx))
+                                .primary()
+                                .small()
+                                .h(px(26.))
+                                .label("Install")
+                                .disabled(is_busy)
+                                .on_click(move |_, _, cx| {
+                                    let n = target_name.clone();
+                                    app_click.update(cx, |s, cx| {
+                                        if s.agy_link_loading {
+                                            return;
+                                        }
+                                        s.send_agy_command(format!("/agy plugin enable {n}"), cx);
+                                    });
+                                })
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        };
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(status_badge)
+                            .child(action_btn)
+                    }),
+                )
+                .description(SharedString::from(desc)),
+            );
+        }
+    }
     let agy_cli_group = SettingGroup::new()
         .title("agy-cli settings")
         .item(
@@ -2956,5 +2975,5 @@ pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, 
         .group(image_group)
         .group(exec_group)
         .group(agy_cli_group)
-        .group(agy_tools_group)
+        .group(agy_plugins_group)
 }

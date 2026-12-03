@@ -365,6 +365,8 @@ pub struct ModelInfo {
     #[serde(default)]
     pub context_window: Option<u64>,
     #[serde(default)]
+    pub max_input_tokens: Option<u64>,
+    #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
     pub thinking_levels: Vec<String>,
@@ -376,6 +378,12 @@ impl ModelInfo {
     pub fn display_label(&self) -> SharedString {
         let name = self.name.as_deref().unwrap_or(&self.id);
         SharedString::from(format!("{name} ({})", self.provider))
+    }
+
+    pub fn effective_input_limit(&self) -> Option<u64> {
+        self.max_input_tokens
+            .filter(|&v| v > 0)
+            .or(self.context_window)
     }
 }
 
@@ -859,6 +867,7 @@ pub struct ConfiguredModelInfo {
     pub id: String,
     pub name: Option<String>,
     pub context_window: Option<u64>,
+    pub max_input_tokens: Option<u64>,
     pub max_tokens: Option<u64>,
     pub input: Vec<String>,
     pub reasoning: bool,
@@ -877,6 +886,7 @@ pub struct ConfiguredProviderInfo {
     pub base_url: Option<String>,
     pub api: Option<String>,
     pub has_api_key: bool,
+    pub supports_developer_role: Option<bool>,
     pub models: Vec<ConfiguredModelInfo>,
 }
 
@@ -983,6 +993,25 @@ pub struct AgyLinkCacheStats {
     pub last: Option<AgyLinkCacheLastSample>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyLinkPluginInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub repo_url: Option<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgyLinkSettings {
@@ -1047,6 +1076,8 @@ pub struct AgyLinkSettings {
     #[serde(default)]
     pub image_tool: bool,
     #[serde(default)]
+    pub plugins: Vec<AgyLinkPluginInfo>,
+    #[serde(default)]
     pub auto_compact_override: u64,
     #[serde(default = "default_agy_effective_compact_limit")]
     pub effective_compact_limit: u64,
@@ -1056,6 +1087,24 @@ pub struct AgyLinkSettings {
     pub slim_prompt_rules: bool,
     #[serde(default = "default_agy_prompt_max_bytes")]
     pub prompt_max_bytes: u64,
+    #[serde(default = "default_agy_true")]
+    pub native_subagents: bool,
+    #[serde(default)]
+    pub mac_file_auth_only: bool,
+    #[serde(default = "default_agy_pool_reset_wait_ms")]
+    pub pool_reset_wait_ms: u64,
+    #[serde(default)]
+    pub add_dirs: Vec<String>,
+    #[serde(default = "default_agy_true")]
+    pub mcp_schema_doctor: bool,
+    #[serde(default)]
+    pub mcp_always_load_max_bytes: u64,
+    #[serde(default = "default_agy_true")]
+    pub respect_external_sign_in: bool,
+    #[serde(default = "default_agy_true")]
+    pub show_orchestration: bool,
+    #[serde(default = "default_agy_schedule_release_seconds")]
+    pub schedule_release_seconds: u32,
     #[serde(default = "default_agy_transport")]
     pub transport: String,
     #[serde(default)]
@@ -1124,6 +1173,18 @@ fn default_agy_prompt_max_bytes() -> u64 {
     150_000
 }
 
+fn default_agy_true() -> bool {
+    true
+}
+
+fn default_agy_pool_reset_wait_ms() -> u64 {
+    900_000
+}
+
+fn default_agy_schedule_release_seconds() -> u32 {
+    10
+}
+
 fn default_agy_transport() -> String {
     "acp".to_string()
 }
@@ -1161,11 +1222,21 @@ impl Default for AgyLinkSettings {
             image_retries: default_agy_image_retries(),
             image_output_dir: String::new(),
             image_tool: false,
+            plugins: Vec::new(),
             auto_compact_override: 0,
             effective_compact_limit: default_agy_effective_compact_limit(),
             model_api_max_retries: default_agy_model_api_max_retries(),
             slim_prompt_rules: default_agy_slim_prompt_rules(),
             prompt_max_bytes: default_agy_prompt_max_bytes(),
+            native_subagents: default_agy_true(),
+            mac_file_auth_only: false,
+            pool_reset_wait_ms: default_agy_pool_reset_wait_ms(),
+            add_dirs: Vec::new(),
+            mcp_schema_doctor: default_agy_true(),
+            mcp_always_load_max_bytes: 0,
+            respect_external_sign_in: default_agy_true(),
+            show_orchestration: default_agy_true(),
+            schedule_release_seconds: default_agy_schedule_release_seconds(),
             transport: default_agy_transport(),
             acp_active_processes: 0,
             acp_sessions: 0,
