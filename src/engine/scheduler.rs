@@ -1,23 +1,6 @@
-//! Native Rust cron scheduler (`pi-gpui/src/engine/scheduler.rs`).
-//!
-//! Replaces the permanent Node.js background timer with a lightweight Rust 5-field cron
-//! parser (`minute hour day_of_month month day_of_week`), file lease management, and
-//! due-task detection reading `~/.pi/agent/scheduled-tasks.json` directly.
-
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+//! Lightweight Rust 5-field cron parser & timezone preview utilities.
 
 use chrono::{DateTime, Datelike, FixedOffset, Local, Offset, Timelike};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-
-use crate::client::local_store::{load_scheduled_tasks_local, write_json_pretty_atomic};
-use crate::client::native_index::user_home;
-use crate::client::types::ScheduledTask;
-
-fn pi_agent_dir() -> PathBuf {
-    user_home().join(".pi").join("agent")
-}
 
 /// Curated standard world timezone descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,104 +249,6 @@ pub fn unix_secs_to_utc_parts(secs: u64) -> (i32, usize, usize, usize, usize, us
     (year, m, d, hour, minute, dow)
 }
 
-/// File lease at `~/.pi/agent/scheduled-tasks/scheduler-lease.json` to prevent duplicate execution.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SchedulerLease {
-    pub holder_pid: u32,
-    pub acquired_at_ms: u64,
-    pub expires_at_ms: u64,
-}
-
-fn lease_file_path() -> PathBuf {
-    pi_agent_dir()
-        .join("scheduled-tasks")
-        .join("scheduler-lease.json")
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
-pub fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(unix)]
-    unsafe {
-        let res = kill(pid as i32, 0);
-        if res == 0 {
-            return true;
-        }
-        std::io::Error::last_os_error().raw_os_error() == Some(1)
-    }
-    #[cfg(not(unix))]
-    true
-}
-
-/// Attempts to acquire or renew the scheduler lease for `ttl_ms` (default 90_000ms).
-pub fn try_acquire_scheduler_lease(ttl_ms: u64) -> bool {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let my_pid = std::process::id();
-    let path = lease_file_path();
-
-    if let Ok(raw) = std::fs::read_to_string(&path)
-        && let Ok(existing) = serde_json::from_str::<SchedulerLease>(&raw)
-        && existing.holder_pid != my_pid
-        && existing.expires_at_ms > now_ms
-    {
-        // Only yield if the holding process is genuinely still alive
-        if is_pid_alive(existing.holder_pid) {
-            return false;
-        }
-    }
-
-    let lease = SchedulerLease {
-        holder_pid: my_pid,
-        acquired_at_ms: now_ms,
-        expires_at_ms: now_ms + ttl_ms,
-    };
-    if let Ok(val) = serde_json::to_value(&lease) {
-        let _ = write_json_pretty_atomic(&path, &val);
-        true
-    } else {
-        false
-    }
-}
-
-/// Returns enabled scheduled tasks whose `next_run_at` or cron expression is due at `now_ms`.
-pub fn find_due_scheduled_tasks(now_ms: u64) -> Vec<ScheduledTask> {
-    let tasks = load_scheduled_tasks_local();
-    let mut due = Vec::new();
-
-    for task in tasks {
-        if !task.enabled {
-            continue;
-        }
-        if let Some(ref next_iso) = task.next_run_at
-            && let Some(next_ms) = parse_epoch_or_iso_ms(next_iso)
-            && next_ms <= now_ms
-        {
-            due.push(task);
-        }
-    }
-    due
-}
-
-fn parse_epoch_or_iso_ms(s: &str) -> Option<u64> {
-    let trimmed = s.trim();
-    if let Ok(ms) = trimmed.parse::<u64>() {
-        return Some(ms);
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.timestamp_millis() as u64);
-    }
-    None
-}
-
 /// Computes the next `count` Unix timestamps (in ms) for a cron expression in the specified timezone.
 pub fn preview_cron_runs_tz_ms(
     cron_expr: &str,
@@ -383,23 +268,6 @@ pub fn preview_cron_runs_tz_ms(
         }
     }
     Ok(out)
-}
-
-/// Preview helper that computes the next `count` UTC timestamps (in ms) for a cron expression.
-pub fn preview_cron_runs_utc_ms(cron_expr: &str, from_ms: u64, count: usize) -> Result<Vec<u64>, String> {
-    preview_cron_runs_tz_ms(cron_expr, Some("UTC"), from_ms, count)
-}
-
-/// Returns a JSON preview matching `/api/scheduled-tasks/preview`.
-pub fn preview_schedule_local(cron_expr: &str, count: usize) -> Value {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    match preview_cron_runs_utc_ms(cron_expr, now_ms, count) {
-        Ok(runs) => json!({ "ok": true, "nextRunsMs": runs }),
-        Err(e) => json!({ "ok": false, "error": e }),
-    }
 }
 
 #[cfg(test)]

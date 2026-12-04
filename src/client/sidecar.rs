@@ -102,37 +102,56 @@ pub fn sidecar_log_path() -> PathBuf {
 }
 
 /// Returns the most actionable error line from the last sidecar startup log, if any.
+/// Cached by file `(modified, len)` so UI renders never re-read disk on every frame.
 pub fn read_last_sidecar_error() -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    type CacheEntry = (Option<(std::time::SystemTime, u64)>, Option<String>);
+    static CACHE: OnceLock<Mutex<CacheEntry>> = OnceLock::new();
+
     let path = sidecar_log_path();
-    let content = std::fs::read_to_string(path).ok()?;
+    let meta_key = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| Some((m.modified().ok()?, m.len())));
+    let lock = CACHE.get_or_init(|| Mutex::new((None, None)));
+    if let Ok(guard) = lock.lock() {
+        if guard.0 == meta_key && meta_key.is_some() {
+            return guard.1.clone();
+        }
+    }
+    let content = std::fs::read_to_string(&path).ok()?;
     let lines: Vec<&str> = content
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    let picked = lines
-        .iter()
-        .rev()
-        .find(|l| {
-            l.contains("Pi core was not found")
-                || l.contains("Failed to spawn sidecar")
-                || l.contains("Node.js")
-                || l.contains("ERR_MODULE_NOT_FOUND")
-                || l.contains("Cannot find package")
-                || l.contains("Startup failed")
-        })
-        .or_else(|| lines.last())
-        .copied()?;
-    let trimmed = picked.trim();
-    if trimmed.chars().count() > 180 {
-        let short: String = trimmed.chars().take(177).collect();
-        Some(format!("{short}..."))
+    let result = if lines.is_empty() {
+        None
     } else {
-        Some(trimmed.to_string())
+        let picked = lines
+            .iter()
+            .rev()
+            .find(|l| {
+                l.contains("Pi core was not found")
+                    || l.contains("Failed to spawn sidecar")
+                    || l.contains("Node.js")
+                    || l.contains("ERR_MODULE_NOT_FOUND")
+                    || l.contains("Cannot find package")
+                    || l.contains("Startup failed")
+            })
+            .or_else(|| lines.last())
+            .copied()?;
+        let trimmed = picked.trim();
+        if trimmed.chars().count() > 180 {
+            let short: String = trimmed.chars().take(177).collect();
+            Some(format!("{short}..."))
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+    if let Ok(mut guard) = lock.lock() {
+        *guard = (meta_key, result.clone());
     }
+    result
 }
 
 /// Where the sidecar's stderr goes: the last startup log, or a null sink when

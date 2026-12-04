@@ -189,14 +189,6 @@ pub fn render_sidebar(
     let workflows_active =
         state.right_panel_open && state.right_panel_tab == RightPanelTab::Workflows;
 
-    let tasks_count = state
-        .tasks
-        .iter()
-        .filter(|t| t.status == "running" || t.status == "waiting")
-        .count();
-    let sched_count = state.scheduled_tasks.len();
-    let arts_count = state.artifacts.len();
-
     // Top-level Views pinned above the scrollable chat/project list
     let top_nav = v_flex()
         .flex_shrink_0()

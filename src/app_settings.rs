@@ -347,15 +347,28 @@ fn import_legacy(path: &Path) -> AppSettings {
     settings
 }
 
-/// Reads the configuration file. A missing file is imported from the legacy
-/// appearance file once (and written out), so the JSON file becomes the source
-/// of truth from then on.
+fn settings_cache() -> &'static std::sync::RwLock<Option<AppSettings>> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<Option<AppSettings>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// Reads the configuration file (served from an in-memory cache after first load).
+/// A missing file is imported from the legacy appearance file once (and written out).
 pub fn load_app_settings() -> AppSettings {
+    if let Ok(guard) = settings_cache().read() {
+        if let Some(ref cached) = *guard {
+            return cached.clone();
+        }
+    }
     let path = settings_path();
     if let Ok(raw) = std::fs::read_to_string(&path) {
         if let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw) {
             if parsed.version == 0 {
                 parsed.version = current_version();
+            }
+            if let Ok(mut guard) = settings_cache().write() {
+                *guard = Some(parsed.clone());
             }
             return parsed;
         }
@@ -380,6 +393,9 @@ pub fn load_app_settings() -> AppSettings {
 }
 
 pub fn save_app_settings(settings: &AppSettings) {
+    if let Ok(mut guard) = settings_cache().write() {
+        *guard = Some(settings.clone());
+    }
     let path = settings_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);

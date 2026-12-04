@@ -427,6 +427,29 @@ impl ChatPanel {
     }
 
     fn sync_scroller_with_messages(&mut self, app: &Entity<AppState>, cx: &mut Context<Self>) {
+        // Zero-allocation fast path when nothing in message list, session, or font changed
+        {
+            let state = app.read(cx);
+            let new_count = state.messages.len();
+            let font_sz = state.chat_font_size;
+            let tail_sig = state.messages.last().map(|m| {
+                (
+                    m.id,
+                    m.content.len(),
+                    m.process_steps.len(),
+                    m.thinking.len(),
+                    m.is_streaming || state.is_agent_running || state.is_compacting,
+                )
+            });
+            if state.active_session_id == self.last_session_id
+                && new_count == self.last_message_count
+                && font_sz == self.last_font_size
+                && tail_sig == self.last_tail_sig
+                && self.row_cache.len() <= 300
+            {
+                return;
+            }
+        }
         let (new_count, sid, font_sz, tail_sig, keep_ids, next_turns, next_msg_ids) = {
             let state = app.read(cx);
             let new_count = state.messages.len();

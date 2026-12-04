@@ -400,11 +400,6 @@ impl Render for WorkspaceView {
                 window,
                 cx,
             ))
-            .child(crate::panels::agy_link_modal::render_agy_link_overlay(
-                &self.app_state,
-                window,
-                cx,
-            ))
             .children(self.new_session_questionnaire.clone())
             .children(self.notes_modal.clone())
             .children(self.credentials_modal.clone())

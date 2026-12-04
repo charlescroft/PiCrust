@@ -211,7 +211,7 @@ pub fn render_status_bar(
         });
 
     if let Some(branch_name) = branch {
-        let branches = get_local_git_branches(&state.active_cwd);
+        let active_cwd_for_menu = state.active_cwd.clone();
         let app_switch_branch = app_state.clone();
         let current_branch = branch_name.to_string();
 
@@ -223,6 +223,7 @@ pub fn render_status_bar(
             .label(branch_name)
             .tooltip(tr(locale, "status.switchBranch"))
             .dropdown_menu_with_anchor(gpui_kit::Anchor::BottomLeft, move |mut menu, window, cx| {
+                let branches = get_local_git_branches(&active_cwd_for_menu);
                 menu = menu
                     .min_w(px(340.))
                     .max_w(px(400.))

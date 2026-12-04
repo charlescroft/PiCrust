@@ -176,22 +176,6 @@ pub fn save_appearance_prefs(prefs: &AppearancePrefs) {
     crate::app_settings::update_app_settings(|settings| prefs.apply_to(settings));
 }
 
-pub fn font_size_from_str(s: &str) -> ChatFontSize {
-    match s {
-        "small" => ChatFontSize::Small,
-        "large" => ChatFontSize::Large,
-        _ => ChatFontSize::Medium,
-    }
-}
-
-pub fn font_size_to_str(sz: ChatFontSize) -> &'static str {
-    match sz {
-        ChatFontSize::Small => "small",
-        ChatFontSize::Medium => "medium",
-        ChatFontSize::Large => "large",
-    }
-}
-
 pub fn locale_from_prefs(s: &str) -> AppLocale {
     AppLocale::from_code(s)
 }

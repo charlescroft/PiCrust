@@ -82,7 +82,6 @@ pub enum RightPanelTab {
 pub struct AppState {
     pub client: PiDaemonClient,
     pub _sidecar: Option<SidecarProcess>,
-    pub worker_manager: crate::engine::worker_manager::ScaleToZeroWorkerManager,
     pub sidecar_connected: bool,
     pub sidecar_reconnect_epoch: u64,
     pub controller: SessionController,
@@ -261,15 +260,12 @@ pub struct AppState {
     pub status_banner: Option<SharedString>,
     pub agy_link_state: Option<AgyLinkState>,
     pub agy_link_status_text: Option<String>,
-    pub agy_link_modal_open: bool,
     pub notes_modal_open: bool,
     pub credentials_modal_open: bool,
-    pub agy_link_modal_tab: usize,
     pub agy_link_loading: bool,
     pub agy_link_copy_auth_url_pending: bool,
     pub agy_link_auth_copied: bool,
     pub agy_link_details_account_id: Option<String>,
-    pub agy_link_proxy_input: Option<Entity<gpui_kit::component::input::InputState>>,
     pub settings_deleting_keys: std::collections::HashSet<String>,
     pub suppress_next_prompt_reload: bool,
     pub settings_open_nonce: u64,
@@ -452,15 +448,9 @@ impl AppState {
             }
         }).detach();
 
-        let worker_manager = crate::engine::worker_manager::ScaleToZeroWorkerManager::new(
-            port,
-            client.token.clone(),
-            client.instance_id.clone(),
-        );
         let mut state = Self {
             client,
             _sidecar: sidecar,
-            worker_manager,
             sidecar_connected: false,
             sidecar_reconnect_epoch: 0,
             controller: ctrl,
@@ -612,15 +602,12 @@ impl AppState {
             status_banner: None,
             agy_link_state: None,
             agy_link_status_text: None,
-            agy_link_modal_open: false,
             notes_modal_open: false,
             credentials_modal_open: false,
-            agy_link_modal_tab: 0,
             agy_link_loading: false,
             agy_link_copy_auth_url_pending: false,
             agy_link_auth_copied: false,
             agy_link_details_account_id: None,
-            agy_link_proxy_input: None,
             settings_deleting_keys: std::collections::HashSet::new(),
             suppress_next_prompt_reload: false,
             settings_open_nonce: 0,
@@ -652,7 +639,6 @@ impl AppState {
             let _ = entity.update(cx, |this, cx| {
                 this.refresh_from_sidecar(cx);
                 this.start_external_jsonl_watcher(cx);
-                this.start_native_scheduler_and_worker_reaper(cx);
                 this.start_sidecar_watchdog(cx);
                 if this.core_mode == "auto" {
                     this.probe_core_candidates(cx);
@@ -4326,34 +4312,6 @@ impl AppState {
         .detach();
     }
 
-    /// Computes the current `WorkerLivenessState` across foreground turns, subagent runs,
-    /// pending `extension_ui_request` dialogs, and connected MCP servers (§6.3.3).
-    pub fn current_worker_liveness(&self) -> crate::engine::worker_manager::WorkerLivenessState {
-        let active_foreground_runs = if self.is_agent_running { 1 } else { 0 }
-            + self.running_session_ids.len();
-        let active_subagent_runs = self
-            .subagent_runs
-            .iter()
-            .chain(self.tool_subagent_runs.iter())
-            .chain(self.background_task_runs.iter())
-            .filter(|r| matches!(r.state.as_str(), "running" | "queued" | "starting"))
-            .count();
-        let pending_ui_requests = usize::from(self.pending_ui_request.is_some())
-            + self.dialog_queue.len();
-        let active_mcp_sessions = self
-            .mcp_servers
-            .iter()
-            .filter(|s| s.status == "connected")
-            .count();
-
-        crate::engine::worker_manager::WorkerLivenessState {
-            active_foreground_runs,
-            active_subagent_runs,
-            pending_ui_requests,
-            active_mcp_sessions,
-        }
-    }
-
     /// Persistent connection watchdog: keeps the sidecar permanently connected,
     /// tolerates transient slowness, and seamlessly respawns + rebinds SSE if it ever drops.
     pub fn start_sidecar_watchdog(&mut self, cx: &mut Context<Self>) {
@@ -4490,44 +4448,6 @@ impl AppState {
                             }
                         }
                     });
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Starts the native Rust cron scheduler and Scale-to-Zero RPC worker reaper loop (§6.3.3).
-    pub fn start_native_scheduler_and_worker_reaper(&mut self, cx: &mut Context<Self>) {
-        let entity = cx.entity().clone();
-        cx.spawn(async move |_, cx| {
-            let mut wait_secs = 30u64;
-            loop {
-                smol::Timer::after(std::time::Duration::from_secs(wait_secs)).await;
-                let mut alive = false;
-                let _ = entity.update(cx, |this, cx| {
-                    alive = true;
-                    wait_secs = if this.sidecar_connected && !this.window_active {
-                        60
-                    } else {
-                        30
-                    };
-                    // Keep persistent long connection per user instruction; never terminate the worker for idle memory savings
-                    // Native scheduler lease & due-task check when sidecar is not owning scheduler
-                    if !this.sidecar_connected
-                        && crate::engine::scheduler::try_acquire_scheduler_lease(90_000)
-                    {
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        let due = crate::engine::scheduler::find_due_scheduled_tasks(now_ms);
-                        if !due.is_empty() {
-                            this.refresh_scheduled_tasks(cx);
-                        }
-                    }
-                });
-                if !alive {
-                    break;
                 }
             }
         })
@@ -7390,7 +7310,6 @@ impl AppState {
         if !self.has_agy_link_installed() {
             return;
         }
-        self.agy_link_modal_open = false;
         self.notes_modal_open = false;
         self.credentials_modal_open = false;
         self.settings_initial_page = 6;
@@ -7400,14 +7319,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn close_agy_link_modal(&mut self, cx: &mut Context<Self>) {
-        self.agy_link_modal_open = false;
-        self.agy_link_details_account_id = None;
-        cx.notify();
-    }
-
     pub fn open_notes_modal(&mut self, cx: &mut Context<Self>) {
-        self.agy_link_modal_open = false;
         self.credentials_modal_open = false;
         self.notes_modal_open = true;
         cx.notify();
@@ -7456,7 +7368,6 @@ impl AppState {
     }
 
     pub fn open_credentials_modal(&mut self, cx: &mut Context<Self>) {
-        self.agy_link_modal_open = false;
         self.notes_modal_open = false;
         self.credentials_modal_open = true;
         cx.notify();
@@ -8128,349 +8039,13 @@ impl AppState {
             text
         };
 
-        // If sidecar is offline, attempt native Rust LLM streaming + built-in tool execution
-        // (§6.3.2), falling back to the local preview only when no provider key is configured.
         if !self.sidecar_connected {
             self.controller.send_in_flight = false;
-            self.is_agent_running = true;
-            let reply_id = self.controller.alloc_msg_id();
-            let model_label = self.selected_model.as_ref().map(ModelInfo::display_label);
-
-            let selected_provider_and_model = self
-                .selected_model
-                .as_ref()
-                .map(|m| (m.provider.clone(), m.id.clone()));
-
-            let native_resolved = selected_provider_and_model.and_then(|(prov, mid)| {
-                crate::engine::llm_stream::resolve_provider_endpoint_and_key(&prov)
-                    .ok()
-                    .map(|(kind, base_url, api_key)| (prov, mid, kind, base_url, api_key))
-            });
-
-            if let Some((provider_id, model_id, api_kind, base_url, api_key)) = native_resolved {
-                self.messages.push(ChatMessage {
-                    id: reply_id,
-                    entry_id: None,
-                    role: MessageRole::Assistant,
-                    model_label,
-                    timestamp: SharedString::from("Streaming…"),
-                    thinking: SharedString::default(),
-                    process_steps: Vec::new(),
-                    process_message_count: 1,
-                    thinking_ms: None,
-                    thinking_expanded: false,
-                    content: String::new(),
-                    tool_calls: Vec::new(),
-                    attachments: Vec::new(),
-                    is_streaming: true,
-                    turn_duration_ms: None,
-                    token_summary: None,
-                    turn_usage: None,
-                    stop_reason: None,
-                    error_message: None,
-                });
-
-                let mut history: Vec<crate::engine::llm_stream::NativeChatMessage> = self
-                    .messages
-                    .iter()
-                    .filter(|m| m.id != reply_id)
-                    .filter_map(|m| match m.role {
-                        MessageRole::User => Some(crate::engine::llm_stream::NativeChatMessage {
-                            role: "user".to_string(),
-                            content: m.content.clone(),
-                            tool_call_id: None,
-                            tool_calls: Vec::new(),
-                        }),
-                        MessageRole::Assistant if !m.content.trim().is_empty() => {
-                            Some(crate::engine::llm_stream::NativeChatMessage {
-                                role: "assistant".to_string(),
-                                content: m.content.clone(),
-                                tool_call_id: None,
-                                tool_calls: Vec::new(),
-                            })
-                        }
-                        _ => None,
-                    })
-                    .collect();
-
-                let allowed_tools: Vec<String> = self
-                    .tool_preset
-                    .tool_names()
-                    .into_iter()
-                    .map(String::from)
-                    .collect();
-                let mut tool_defs: Vec<crate::engine::llm_stream::NativeToolDefinition> =
-                    crate::engine::native_tools::builtin_tool_definitions()
-                        .into_iter()
-                        .filter(|t| allowed_tools.iter().any(|n| n == &t.name))
-                        .collect();
-                if allowed_tools.iter().any(|n| n == "codemode") {
-                    tool_defs.push(crate::engine::llm_stream::NativeToolDefinition {
-                        name: "codemode".to_string(),
-                        description: "Execute JavaScript in the QuickJS/JavaScriptCore sandbox with pi.read, pi.write, and pi.edit.".to_string(),
-                        parameters: serde_json::json!({
-                            "type": "object",
-                            "properties": {
-                                "script": { "type": "string", "description": "JavaScript source code to evaluate" }
-                            },
-                            "required": ["script"]
-                        }),
-                    });
-                }
-
-                let cwd = self.active_cwd.clone();
-                let thinking_lvl = Some(self.thinking_level.as_str().to_string());
-                let http_client = self.client.raw_http();
-                let entity = cx.entity().clone();
-                let started_at = std::time::Instant::now();
-
-                cx.spawn(async move |_, cx| {
-                    for _step in 0..8 {
-                        let req = crate::engine::llm_stream::NativeLlmStreamRequest {
-                            provider_id: provider_id.clone(),
-                            model_id: model_id.clone(),
-                            api_kind,
-                            base_url: base_url.clone(),
-                            api_key: api_key.clone(),
-                            system_prompt: Some(format!(
-                                "You are Pi Agent running natively in Rust gpui. Working directory: {}",
-                                cwd.display()
-                            )),
-                            messages: history.clone(),
-                            tools: tool_defs.clone(),
-                            max_tokens: Some(4096),
-                            thinking_level: thinking_lvl.clone(),
-                        };
-
-                        let mut rx = crate::engine::llm_stream::spawn_native_llm_stream(
-                            http_client.clone(),
-                            req,
-                        );
-                        let mut step_text = String::new();
-                        let mut completed_calls = Vec::new();
-                        let mut stream_err = None;
-
-                        while let Some(ev) = rx.recv().await {
-                            match ev {
-                                crate::engine::llm_stream::NativeLlmStreamEvent::TextDelta(delta) => {
-                                    step_text.push_str(&delta);
-                                    let _ = entity.update(cx, |this, cx| {
-                                        if let Some(m) = this.messages.iter_mut().find(|m| m.id == reply_id) {
-                                            m.content.push_str(&delta);
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                                crate::engine::llm_stream::NativeLlmStreamEvent::ThinkingDelta(delta) => {
-                                    let _ = entity.update(cx, |this, cx| {
-                                        if let Some(m) = this.messages.iter_mut().find(|m| m.id == reply_id) {
-                                            let mut t = m.thinking.to_string();
-                                            t.push_str(&delta);
-                                            let shared = SharedString::from(t);
-                                            m.thinking = shared.clone();
-                                            if let Some(ProcessStep::Thinking(prev)) = m.process_steps.first_mut() {
-                                                *prev = shared;
-                                            } else {
-                                                m.process_steps.insert(0, ProcessStep::Thinking(shared));
-                                            }
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                                crate::engine::llm_stream::NativeLlmStreamEvent::ToolCallComplete(call) => {
-                                    completed_calls.push(call);
-                                }
-                                crate::engine::llm_stream::NativeLlmStreamEvent::Usage {
-                                    input_tokens,
-                                    output_tokens,
-                                    cache_read_tokens,
-                                } => {
-                                    let _ = entity.update(cx, |this, cx| {
-                                        if let Some(m) = this.messages.iter_mut().find(|m| m.id == reply_id) {
-                                            m.turn_usage = Some(crate::client::types::TurnUsage {
-                                                input_tokens,
-                                                output_tokens,
-                                                cache_read_tokens,
-                                                cache_write_tokens: 0,
-                                                total_tokens: input_tokens + output_tokens + cache_read_tokens,
-                                                cost_usd: 0.0,
-                                            });
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                                crate::engine::llm_stream::NativeLlmStreamEvent::Error(e) => {
-                                    stream_err = Some(e);
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        if let Some(err) = stream_err {
-                            let _ = entity.update(cx, |this, cx| {
-                                if let Some(m) = this.messages.iter_mut().find(|m| m.id == reply_id) {
-                                    m.error_message = Some(SharedString::from(err));
-                                    m.stop_reason = Some(SharedString::from("error"));
-                                    m.is_streaming = false;
-                                    m.timestamp = current_local_hhmm();
-                                }
-                                this.is_agent_running = false;
-                                cx.notify();
-                            });
-                            break;
-                        }
-
-                        if completed_calls.is_empty() {
-                            break;
-                        }
-
-                        history.push(crate::engine::llm_stream::NativeChatMessage {
-                            role: "assistant".to_string(),
-                            content: step_text,
-                            tool_call_id: None,
-                            tool_calls: completed_calls.clone(),
-                        });
-
-                        for call in completed_calls {
-                            let args_vec: Vec<(SharedString, SharedString)> = call
-                                .arguments
-                                .as_object()
-                                .map(|obj| {
-                                    obj.iter()
-                                        .map(|(k, v)| {
-                                            let val_str = v
-                                                .as_str()
-                                                .map(String::from)
-                                                .unwrap_or_else(|| v.to_string());
-                                            (SharedString::from(k.clone()), SharedString::from(val_str))
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-
-                            let tc_id = SharedString::from(call.id.clone());
-                            let tc_name = SharedString::from(call.name.clone());
-                            let initial_item = crate::client::types::ToolCallItem {
-                                id: tc_id.clone(),
-                                name: tc_name.clone(),
-                                arguments: args_vec.clone(),
-                                output: SharedString::default(),
-                                diff_patch: None,
-                                subagent_session_id: None,
-                                is_running: true,
-                                is_error: false,
-                                expanded: false,
-                            };
-
-                            let _ = entity.update(cx, |this, cx| {
-                                if let Some(m) = this.messages.iter_mut().find(|m| m.id == reply_id) {
-                                    m.tool_calls.push(initial_item.clone());
-                                    m.process_steps.push(ProcessStep::ToolCall(initial_item));
-                                }
-                                cx.notify();
-                            });
-
-                            let exec_res = match call.name.as_str() {
-                                "read" => crate::engine::native_tools::execute_read_tool(&cwd, &call.arguments),
-                                "write" => crate::engine::native_tools::execute_write_tool(&cwd, &call.arguments),
-                                "edit" => crate::engine::native_tools::execute_edit_tool(&cwd, &call.arguments),
-                                "bash" => crate::engine::native_tools::execute_bash_tool(&cwd, &call.arguments).await,
-                                "codemode" => {
-                                    let script = call
-                                        .arguments
-                                        .get("script")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
-                                    let eval = crate::engine::quickjs_sandbox::eval_codemode_script(&cwd, script);
-                                    let res_text = if eval.is_error {
-                                        eval.error_message.unwrap_or_else(|| eval.result.to_string())
-                                    } else {
-                                        eval.result.to_string()
-                                    };
-                                    let out = if eval.logs.is_empty() {
-                                        res_text
-                                    } else {
-                                        format!("{}\n{}", eval.logs.join("\n"), res_text)
-                                    };
-                                    crate::engine::native_tools::NativeToolResult {
-                                        output: out,
-                                        is_error: eval.is_error,
-                                        diff: None,
-                                        details: None,
-                                    }
-                                }
-                                other => crate::engine::native_tools::NativeToolResult {
-                                    output: format!("Unsupported native tool: {other}"),
-                                    is_error: true,
-                                    diff: None,
-                                    details: None,
-                                },
-                            };
-
-                            let out_shared = SharedString::from(exec_res.output.clone());
-                            let diff_shared = exec_res.diff.map(SharedString::from);
-                            let is_err = exec_res.is_error;
-
-                            let _ = entity.update(cx, |this, cx| {
-                                if let Some(m) = this.messages.iter_mut().find(|m| m.id == reply_id) {
-                                    for tc in &mut m.tool_calls {
-                                        if tc.id == tc_id {
-                                            tc.output = out_shared.clone();
-                                            tc.diff_patch = diff_shared.clone();
-                                            tc.is_running = false;
-                                            tc.is_error = is_err;
-                                        }
-                                    }
-                                    for step in &mut m.process_steps {
-                                        if let ProcessStep::ToolCall(tc) = step
-                                            && tc.id == tc_id
-                                        {
-                                            tc.output = out_shared.clone();
-                                            tc.diff_patch = diff_shared.clone();
-                                            tc.is_running = false;
-                                            tc.is_error = is_err;
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            });
-
-                            history.push(crate::engine::llm_stream::NativeChatMessage {
-                                role: "tool".to_string(),
-                                content: exec_res.output,
-                                tool_call_id: Some(call.id),
-                                tool_calls: Vec::new(),
-                            });
-                        }
-                    }
-
-                    let elapsed_ms = started_at.elapsed().as_millis() as u64;
-                    let _ = entity.update(cx, |this, cx| {
-                        if let Some(m) = this.messages.iter_mut().find(|m| m.id == reply_id) {
-                            m.is_streaming = false;
-                            m.timestamp = current_local_hhmm();
-                            m.turn_duration_ms = Some(elapsed_ms);
-                        }
-                        this.is_agent_running = false;
-                        cx.notify();
-                    });
-                })
-                .detach();
-                cx.notify();
-                return;
-            }
-
-            let provider_label = self
-                .selected_model
-                .as_ref()
-                .map(ModelInfo::display_label)
-                .unwrap_or_else(|| SharedString::from("the selected model"));
-            let message = format!(
-                "No usable credentials or endpoint for {provider_label}. Open Settings → Models, add a provider, and paste an API key. The desktop never fabricates an assistant reply."
-            );
-            self.record_assistant_error(message);
             self.is_agent_running = false;
+            self.record_assistant_error(
+                "Pi core is disconnected. Click the status indicator in the bottom-left corner to reconnect."
+                    .to_string(),
+            );
             cx.notify();
             return;
         }

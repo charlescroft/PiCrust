@@ -972,8 +972,9 @@ fn render_assistant_row(
         if process_open {
             let mut steps_stack = v_flex().w_full().gap_2().pl_3().border_l_1().border_color(cx.theme().border);
 
-            let steps_to_render: Vec<ProcessStep> = if !msg.process_steps.is_empty() {
-                msg.process_steps.clone()
+            let fallback_steps: Vec<ProcessStep>;
+            let steps_to_render: &[ProcessStep] = if !msg.process_steps.is_empty() {
+                &msg.process_steps
             } else {
                 let mut fallback = Vec::new();
                 if !msg.thinking.is_empty() {
@@ -982,14 +983,15 @@ fn render_assistant_row(
                 for tc in &msg.tool_calls {
                     fallback.push(ProcessStep::ToolCall(tc.clone()));
                 }
-                fallback
+                fallback_steps = fallback;
+                &fallback_steps
             };
 
             let last_compaction_idx = steps_to_render
                 .iter()
                 .rposition(|s| matches!(s, ProcessStep::Compaction(_)));
 
-            for (step_idx, step) in steps_to_render.into_iter().enumerate() {
+            for (step_idx, step) in steps_to_render.iter().enumerate() {
                 let is_pre_compaction = last_compaction_idx
                     .map(|c_idx| step_idx < c_idx)
                     .unwrap_or(false);
@@ -3533,26 +3535,6 @@ fn parse_file_uri_to_path(url: &str) -> Option<PathBuf> {
     let clean = strip_file_line_suffix(&raw);
     let decoded = clean.replace("%20", " ");
     Some(PathBuf::from(decoded))
-}
-
-fn extract_file_links_from_markdown(md: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut rest = md;
-    while let Some(idx) = rest.find("](file://") {
-        let after = &rest[idx + 2..];
-        if let Some(end) = after.find(')') {
-            let uri = &after[..end];
-            if let Some(p) = parse_file_uri_to_path(uri) {
-                if !out.contains(&p) {
-                    out.push(p);
-                }
-            }
-            rest = &after[end + 1..];
-        } else {
-            break;
-        }
-    }
-    out
 }
 
 /// Returns `Some(occurrence_number)` (>= 2) if `msg` is a repeated scheduled/recurring
