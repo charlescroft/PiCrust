@@ -7,7 +7,7 @@ pub mod types;
 pub mod workspace_extras;
 
 use anyhow::Result;
-use reqwest::{Client, Method, RequestBuilder};
+use reqwest::{Client, Method, RequestBuilder, Response};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -27,9 +27,7 @@ pub(crate) fn tokio_runtime() -> &'static tokio::runtime::Handle {
         std::thread::Builder::new()
             .name("picrust-http".to_string())
             .stack_size(512 * 1024)
-            .spawn(move || {
-                rt.block_on(std::future::pending::<()>());
-            })
+            .spawn(move || rt.block_on(std::future::pending::<()>()))
             .expect("spawn single-thread tokio http driver");
         handle
     })
@@ -42,12 +40,9 @@ where
 {
     let (tx, rx) = smol::channel::bounded(1);
     tokio_runtime().spawn(async move {
-        let res = fut.await;
-        let _ = tx.send(res).await;
+        let _ = tx.send(fut.await).await;
     });
-    rx.recv()
-        .await
-        .map_err(|_| anyhow::anyhow!("HTTP worker cancelled"))?
+    rx.recv().await.map_err(|_| anyhow::anyhow!("HTTP worker cancelled"))?
 }
 
 /// Creates a `std::process::Command` with `CREATE_NO_WINDOW` set on Windows so background
@@ -58,10 +53,32 @@ pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Com
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(0x0800_0000);
     }
     cmd
+}
+
+async fn decode_response<T: DeserializeOwned>(resp: Response, rich_error: bool) -> Result<T> {
+    if !rich_error {
+        return Ok(resp.error_for_status()?.json::<T>().await?);
+    }
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if text.trim().is_empty() {
+                    status.to_string()
+                } else {
+                    text.chars().take(300).collect()
+                }
+            });
+        anyhow::bail!("{detail}");
+    }
+    Ok(resp.json::<T>().await?)
 }
 
 #[derive(Clone)]
@@ -83,13 +100,7 @@ impl PiDaemonClient {
             .timeout(Duration::from_secs(60))
             .build()
             .unwrap_or_else(|_| Client::new());
-
-        Self {
-            http,
-            base_url: base_url.into(),
-            token: token.into(),
-            instance_id: instance_id.into(),
-        }
+        Self { http, base_url: base_url.into(), token: token.into(), instance_id: instance_id.into() }
     }
 
     pub fn raw_http(&self) -> Client {
@@ -104,84 +115,70 @@ impl PiDaemonClient {
             .header("x-pi-desktop-instance", &self.instance_id)
     }
 
-    async fn get_json<T: DeserializeOwned + Send + 'static>(&self, path: &str) -> Result<T> {
-        let req1 = self.request(Method::GET, path);
-        let req2 = self.request(Method::GET, path);
-        run_on_tokio(async move {
-            match req1.send().await {
-                Ok(resp) => Ok(resp.error_for_status()?.json::<T>().await?),
-                Err(e) if e.is_connect() => {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    let resp = req2.send().await?.error_for_status()?;
-                    Ok(resp.json::<T>().await?)
-                }
-                Err(e) => Err(e.into()),
-            }
-        })
-        .await
-    }
-
-    async fn post_json<B: Serialize, T: DeserializeOwned + Send + 'static>(&self, path: &str, body: &B) -> Result<T> {
-        let req1 = self.request(Method::POST, path).json(body);
-        let req2 = self.request(Method::POST, path).json(body);
+    async fn send_retry<T: DeserializeOwned + Send + 'static>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+        retry_ms: u64,
+        rich_error: bool,
+    ) -> Result<T> {
+        let build = || {
+            let r = self.request(method.clone(), path);
+            if let Some(b) = body { r.json(b) } else { r }
+        };
+        let (req1, req2) = (build(), build());
         run_on_tokio(async move {
             let resp = match req1.send().await {
                 Ok(r) => r,
                 Err(e) if e.is_connect() => {
-                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    tokio::time::sleep(Duration::from_millis(retry_ms)).await;
                     req2.send().await?
                 }
                 Err(e) => return Err(e.into()),
             };
-            let status = resp.status();
-            if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
-                let detail = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        if text.trim().is_empty() {
-                            status.to_string()
-                        } else {
-                            text.chars().take(300).collect()
-                        }
-                    });
-                return Err(anyhow::anyhow!("{detail}"));
-            }
-            Ok(resp.json::<T>().await?)
+            decode_response(resp, rich_error).await
         })
         .await
     }
 
+    async fn send_once<T: DeserializeOwned + Send + 'static>(
+        &self,
+        req: RequestBuilder,
+        rich_error: bool,
+    ) -> Result<T> {
+        run_on_tokio(async move { decode_response(req.send().await?, rich_error).await }).await
+    }
+
+    async fn get_json<T: DeserializeOwned + Send + 'static>(&self, path: &str) -> Result<T> {
+        self.send_retry(Method::GET, path, Option::<&()>::None, 300, false).await
+    }
+
+    async fn post_json<B: Serialize, T: DeserializeOwned + Send + 'static>(&self, path: &str, body: &B) -> Result<T> {
+        self.send_retry(Method::POST, path, Some(body), 350, true).await
+    }
+
     async fn put_json<B: Serialize, T: DeserializeOwned + Send + 'static>(&self, path: &str, body: &B) -> Result<T> {
-        let req1 = self.request(Method::PUT, path).json(body);
-        let req2 = self.request(Method::PUT, path).json(body);
-        run_on_tokio(async move {
-            match req1.send().await {
-                Ok(resp) => Ok(resp.error_for_status()?.json::<T>().await?),
-                Err(e) if e.is_connect() => {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    let resp = req2.send().await?.error_for_status()?;
-                    Ok(resp.json::<T>().await?)
-                }
-                Err(e) => Err(e.into()),
-            }
-        })
-        .await
+        self.send_retry(Method::PUT, path, Some(body), 300, false).await
+    }
+
+    async fn get_with_cwd(&self, base: &str, cwd: Option<&str>) -> Result<Value> {
+        let path = match cwd {
+            Some(c) => format!("{base}?cwd={}", url_encode(c)),
+            None => base.to_string(),
+        };
+        self.get_json(&path).await
     }
 
     pub async fn health(&self) -> Result<Value> {
         let req = self.request(Method::GET, "/health").timeout(Duration::from_millis(2000));
         let fallback = self.request(Method::GET, "/api/home").timeout(Duration::from_millis(2000));
         run_on_tokio(async move {
-            match req.send().await.and_then(|r| r.error_for_status()) {
-                Ok(resp) => Ok(resp.json::<Value>().await?),
-                Err(_) => {
-                    let resp = fallback.send().await?.error_for_status()?;
-                    Ok(resp.json::<Value>().await?)
-                }
-            }
+            let resp = match req.send().await.and_then(|r| r.error_for_status()) {
+                Ok(r) => r,
+                Err(_) => fallback.send().await?.error_for_status()?,
+            };
+            Ok(resp.json::<Value>().await?)
         })
         .await
     }
@@ -192,8 +189,7 @@ impl PiDaemonClient {
 
     // --- Sessions ---
     pub async fn list_sessions(&self, summary: bool) -> Result<Value> {
-        let path = if summary { "/api/sessions?summary=1" } else { "/api/sessions" };
-        self.get_json(path).await
+        self.get_json(if summary { "/api/sessions?summary=1" } else { "/api/sessions" }).await
     }
 
     pub async fn get_session(&self, id: &str) -> Result<Value> {
@@ -209,23 +205,12 @@ impl PiDaemonClient {
     }
 
     pub async fn rename_session(&self, id: &str, name: &str) -> Result<Value> {
-        let req = self
-            .request(Method::PATCH, &format!("/api/sessions/{id}"))
-            .json(&json!({ "name": name }));
-        run_on_tokio(async move {
-            let resp = req.send().await?.error_for_status()?;
-            Ok(resp.json().await?)
-        })
-        .await
+        let req = self.request(Method::PATCH, &format!("/api/sessions/{id}")).json(&json!({ "name": name }));
+        self.send_once(req, false).await
     }
 
     pub async fn delete_session(&self, id: &str) -> Result<Value> {
-        let req = self.request(Method::DELETE, &format!("/api/sessions/{id}"));
-        run_on_tokio(async move {
-            let resp = req.send().await?.error_for_status()?;
-            Ok(resp.json().await?)
-        })
-        .await
+        self.send_once(self.request(Method::DELETE, &format!("/api/sessions/{id}")), false).await
     }
 
     pub async fn fork_session(&self, id: &str, entry_id: &str) -> Result<Value> {
@@ -234,12 +219,11 @@ impl PiDaemonClient {
 
     pub async fn get_chat_workspace(&self) -> Result<std::path::PathBuf> {
         let val: Value = self.get_json("/api/chat-workspace").await?;
-        let cwd = val
-            .get("cwd")
+        val.get("cwd")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("Missing cwd in /api/chat-workspace response"))?;
-        Ok(std::path::PathBuf::from(cwd))
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("Missing cwd in /api/chat-workspace response"))
     }
 
     // --- Agent commands ---
@@ -261,13 +245,11 @@ impl PiDaemonClient {
             "provider": provider,
             "modelId": model_id,
         });
-        if let Some(tl) = thinking_level {
-            if let Some(obj) = body.as_object_mut() {
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(tl) = thinking_level {
                 obj.insert("thinkingLevel".to_string(), json!(tl));
             }
-        }
-        if !images.is_empty() {
-            if let Some(obj) = body.as_object_mut() {
+            if !images.is_empty() {
                 obj.insert("images".to_string(), json!(images));
             }
         }
@@ -275,8 +257,7 @@ impl PiDaemonClient {
     }
 
     pub async fn get_agent_state(&self, session_id: &str) -> Result<Value> {
-        self.get_json(&format!("/api/agent/{session_id}?systemPrompt=0"))
-            .await
+        self.get_json(&format!("/api/agent/{session_id}?systemPrompt=0")).await
     }
 
     pub async fn send_agent_command(&self, session_id: &str, cmd: Value) -> Result<Value> {
@@ -288,35 +269,19 @@ impl PiDaemonClient {
     }
 
     pub async fn navigate_tree(&self, session_id: &str, target_id: &str) -> Result<Value> {
-        self.send_agent_command(
-            session_id,
-            json!({ "type": "navigate_tree", "targetId": target_id }),
-        )
-        .await
+        self.send_agent_command(session_id, json!({ "type": "navigate_tree", "targetId": target_id })).await
     }
 
     pub async fn set_session_model(&self, session_id: &str, provider: &str, model_id: &str) -> Result<Value> {
-        self.send_agent_command(
-            session_id,
-            json!({ "type": "set_model", "provider": provider, "modelId": model_id }),
-        )
-        .await
+        self.send_agent_command(session_id, json!({ "type": "set_model", "provider": provider, "modelId": model_id })).await
     }
 
     pub async fn set_thinking_level(&self, session_id: &str, level: ThinkingLevel) -> Result<Value> {
-        self.send_agent_command(
-            session_id,
-            json!({ "type": "set_thinking_level", "level": level.as_str() }),
-        )
-        .await
+        self.send_agent_command(session_id, json!({ "type": "set_thinking_level", "level": level.as_str() })).await
     }
 
     pub async fn set_session_tools(&self, session_id: &str, tool_names: &[&str]) -> Result<Value> {
-        self.send_agent_command(
-            session_id,
-            json!({ "type": "set_tools", "toolNames": tool_names }),
-        )
-        .await
+        self.send_agent_command(session_id, json!({ "type": "set_tools", "toolNames": tool_names })).await
     }
 
     pub async fn respond_extension_ui(&self, session_id: &str, request_id: &str, response: Value) -> Result<Value> {
@@ -324,20 +289,13 @@ impl PiDaemonClient {
         body.insert("type".to_string(), json!("extension_ui_response"));
         body.insert("id".to_string(), json!(request_id));
         if let Value::Object(map) = response {
-            for (k, v) in map {
-                body.insert(k, v);
-            }
+            body.extend(map);
         }
         self.send_agent_command(session_id, Value::Object(body)).await
     }
 
     pub fn agent_events_url(&self, session_id: &str) -> String {
-        format!(
-            "{}/api/agent/{}/events?holder={}",
-            self.base_url.trim_end_matches('/'),
-            session_id,
-            self.instance_id
-        )
+        format!("{}/api/agent/{session_id}/events?holder={}", self.base_url.trim_end_matches('/'), self.instance_id)
     }
 
     pub fn running_events_url(&self) -> String {
@@ -346,23 +304,14 @@ impl PiDaemonClient {
 
     // --- Models & Auth ---
     pub async fn get_models(&self, cwd: Option<&str>) -> Result<Value> {
-        let path = match cwd {
-            Some(c) => format!("/api/models?cwd={}", url_encode(c)),
-            None => "/api/models".to_string(),
-        };
-        self.get_json(&path).await
+        self.get_with_cwd("/api/models", cwd).await
     }
 
     pub async fn get_enabled_models(&self, cwd: Option<&str>) -> Result<Value> {
-        let path = match cwd {
-            Some(c) => format!("/api/models/enabled?cwd={}", url_encode(c)),
-            None => "/api/models/enabled".to_string(),
-        };
-        self.get_json(&path).await
+        self.get_with_cwd("/api/models/enabled", cwd).await
     }
 
     pub async fn set_enabled_model(&self, action: Value) -> Result<Value> {
-        // Minimal edit delegated to backend per AGENTS.md hard rule
         self.put_json("/api/models/enabled", &action).await
     }
 
@@ -391,79 +340,47 @@ impl PiDaemonClient {
     }
 
     /// Lists a provider's models by asking the provider's own Base URL, mirroring
-    /// pi's `buildModelsListUrl` (the model list lives on the API root, so chat
-    /// endpoints are stripped first). No pi service is involved.
-    pub async fn discover_models_from_provider(
-        &self,
-        provider_name: &str,
-        provider: &Value,
-    ) -> Result<Value> {
+    /// pi's `buildModelsListUrl`. No pi service is involved.
+    pub async fn discover_models_from_provider(&self, provider_name: &str, provider: &Value) -> Result<Value> {
         let base = provider
             .get("baseUrl")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("Provider has no Base URL"))?
-            .trim_end_matches('/')
-            .to_string();
-        let api = provider
-            .get("api")
-            .and_then(Value::as_str)
-            .unwrap_or("openai-completions")
-            .to_string();
-        // Credentials come from, in order: a models.json `$ENV` reference (resolved
-        // here), a literal `apiKey`, then pi's own credential store — GET redacts
-        // literal keys, and without a token every authenticated provider answers 401.
+            .trim_end_matches('/');
+        let api = provider.get("api").and_then(Value::as_str).unwrap_or("openai-completions");
         let api_key = resolve_provider_key(provider, provider_name);
 
-        let mut url = build_models_url(&base, &api)?;
-        match api.as_str() {
-            "anthropic-messages" => {
-                if !url.contains("limit=") {
-                    url.push_str(if url.contains('?') { "&limit=100" } else { "?limit=100" });
-                }
-            }
-            "google-generative-ai" => {
-                if !url.contains("pageSize=") {
-                    url.push_str(if url.contains('?') { "&pageSize=100" } else { "?pageSize=100" });
-                }
-            }
-            _ => {}
+        let mut url = build_models_url(base, api)?;
+        let extra_param = match api {
+            "anthropic-messages" if !url.contains("limit=") => Some("limit=100"),
+            "google-generative-ai" if !url.contains("pageSize=") => Some("pageSize=100"),
+            _ => None,
+        };
+        if let Some(p) = extra_param {
+            url.push(if url.contains('?') { '&' } else { '?' });
+            url.push_str(p);
         }
 
-        let http = self.http.clone();
-        let client = self.clone();
-        let req = http.get(&url).header("Accept", "application/json");
-        let req = match api.as_str() {
-            "anthropic-messages" => {
-                let mut r = req.header("anthropic-version", "2023-06-01");
-                if let Some(key) = api_key.as_deref() {
-                    r = r.header("x-api-key", key);
-                }
-                r
-            }
-            "google-generative-ai" => match api_key.as_deref() {
-                Some(key) => req.header("x-goog-api-key", key),
-                None => req,
-            },
-            _ => match api_key.as_deref() {
-                Some(key) => req.header("Authorization", format!("Bearer {key}")),
-                None => req,
-            },
-        };
-        let _ = client;
+        let mut req = self.http.get(&url).header("Accept", "application/json");
+        if api == "anthropic-messages" {
+            req = req.header("anthropic-version", "2023-06-01");
+        }
+        if let Some(key) = api_key.as_deref() {
+            req = match api {
+                "anthropic-messages" => req.header("x-api-key", key),
+                "google-generative-ai" => req.header("x-goog-api-key", key),
+                _ => req.header("Authorization", format!("Bearer {key}")),
+            };
+        }
 
         run_on_tokio(async move {
             let resp = req.send().await?;
             let status = resp.status();
             let text = resp.text().await?;
             if !status.is_success() {
-                anyhow::bail!(
-                    "{} -> HTTP {}: {}",
-                    url,
-                    status.as_u16(),
-                    text.chars().take(300).collect::<String>()
-                );
+                anyhow::bail!("{url} -> HTTP {}: {}", status.as_u16(), text.chars().take(300).collect::<String>());
             }
             let payload: Value = serde_json::from_str(&text)
                 .map_err(|_| anyhow::anyhow!("Upstream model list was not valid JSON"))?;
@@ -477,14 +394,7 @@ impl PiDaemonClient {
     }
 
     pub async fn discover_provider_models(&self, provider_name: &str, provider: Value) -> Result<Value> {
-        self.post_json(
-            "/api/models-config/discover",
-            &json!({
-                "providerName": provider_name,
-                "provider": provider,
-            }),
-        )
-        .await
+        self.post_json("/api/models-config/discover", &json!({ "providerName": provider_name, "provider": provider })).await
     }
 
     pub async fn get_artifacts_settings(&self) -> Result<Value> {
@@ -535,11 +445,7 @@ impl PiDaemonClient {
 
     // --- MCP / Skills / Plugins / Subagents ---
     pub async fn get_mcp(&self, cwd: Option<&str>) -> Result<Value> {
-        let path = match cwd {
-            Some(c) => format!("/api/mcp?cwd={}", url_encode(c)),
-            None => "/api/mcp".to_string(),
-        };
-        self.get_json(&path).await
+        self.get_with_cwd("/api/mcp", cwd).await
     }
 
     pub async fn mcp_action(&self, payload: Value) -> Result<Value> {
@@ -555,25 +461,15 @@ impl PiDaemonClient {
     }
 
     pub async fn get_skills(&self, cwd: Option<&str>) -> Result<Value> {
-        let path = match cwd {
-            Some(c) => format!("/api/skills?cwd={}", url_encode(c)),
-            None => "/api/skills".to_string(),
-        };
-        self.get_json(&path).await
+        self.get_with_cwd("/api/skills", cwd).await
     }
 
     pub async fn toggle_skill(&self, file_path: &str, disable_model_invocation: bool) -> Result<Value> {
-        let req = self
-            .request(Method::PATCH, "/api/skills")
-            .json(&json!({
-                "filePath": file_path,
-                "disableModelInvocation": disable_model_invocation,
-            }));
-        run_on_tokio(async move {
-            let resp = req.send().await?.error_for_status()?;
-            Ok(resp.json().await?)
-        })
-        .await
+        let req = self.request(Method::PATCH, "/api/skills").json(&json!({
+            "filePath": file_path,
+            "disableModelInvocation": disable_model_invocation,
+        }));
+        self.send_once(req, false).await
     }
 
     pub async fn search_skills(&self, query: &str) -> Result<Value> {
@@ -584,32 +480,8 @@ impl PiDaemonClient {
         let req = self
             .request(Method::POST, "/api/skills/install")
             .timeout(Duration::from_secs(125))
-            .json(&json!({
-                "package": package,
-                "scope": scope,
-                "cwd": cwd,
-            }));
-        run_on_tokio(async move {
-            let resp = req.send().await?;
-            let status = resp.status();
-            if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
-                let detail = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        if text.trim().is_empty() {
-                            status.to_string()
-                        } else {
-                            text.chars().take(300).collect()
-                        }
-                    });
-                return Err(anyhow::anyhow!("{detail}"));
-            }
-            Ok(resp.json::<Value>().await?)
-        })
-        .await
+            .json(&json!({ "package": package, "scope": scope, "cwd": cwd }));
+        self.send_once(req, true).await
     }
 
     pub async fn save_subagent_profile(&self, payload: Value) -> Result<Value> {
@@ -617,11 +489,7 @@ impl PiDaemonClient {
     }
 
     pub async fn get_plugins(&self, cwd: Option<&str>) -> Result<Value> {
-        let path = match cwd {
-            Some(c) => format!("/api/plugins?cwd={}", url_encode(c)),
-            None => "/api/plugins".to_string(),
-        };
-        self.get_json(&path).await
+        self.get_with_cwd("/api/plugins", cwd).await
     }
 
     pub async fn plugin_action(&self, payload: Value) -> Result<Value> {
@@ -637,22 +505,11 @@ impl PiDaemonClient {
     }
 
     pub async fn get_subagents(&self, cwd: Option<&str>) -> Result<Value> {
-        let path = match cwd {
-            Some(c) => format!("/api/subagents/profiles?cwd={}", url_encode(c)),
-            None => "/api/subagents/profiles".to_string(),
-        };
-        self.get_json(&path).await
+        self.get_with_cwd("/api/subagents/profiles", cwd).await
     }
 
     pub async fn toggle_subagent_profile(&self, payload: Value) -> Result<Value> {
-        let req = self
-            .request(Method::PATCH, "/api/subagents/profiles")
-            .json(&payload);
-        run_on_tokio(async move {
-            let resp = req.send().await?.error_for_status()?;
-            Ok(resp.json().await?)
-        })
-        .await
+        self.send_once(self.request(Method::PATCH, "/api/subagents/profiles").json(&payload), false).await
     }
 
     // --- Tasks / Scheduled / Artifacts ---
@@ -665,52 +522,15 @@ impl PiDaemonClient {
     }
 
     pub async fn create_scheduled_task_payload(&self, payload: Value) -> Result<Value> {
-        let req = self.request(Method::POST, "/api/scheduled-tasks").json(&payload);
-        run_on_tokio(async move {
-            let resp = req.send().await?;
-            let status = resp.status();
-            let body: Value = resp.json().await.unwrap_or(Value::Null);
-            if !status.is_success() {
-                let msg = body
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-                anyhow::bail!("{msg}");
-            }
-            Ok(body)
-        })
-        .await
+        self.send_once(self.request(Method::POST, "/api/scheduled-tasks").json(&payload), true).await
     }
 
     pub async fn update_scheduled_task(&self, id: &str, payload: Value) -> Result<Value> {
-        let req = self
-            .request(Method::PATCH, &format!("/api/scheduled-tasks/{id}"))
-            .json(&payload);
-        run_on_tokio(async move {
-            let resp = req.send().await?;
-            let status = resp.status();
-            let body: Value = resp.json().await.unwrap_or(Value::Null);
-            if !status.is_success() {
-                let msg = body
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-                anyhow::bail!("{msg}");
-            }
-            Ok(body)
-        })
-        .await
+        self.send_once(self.request(Method::PATCH, &format!("/api/scheduled-tasks/{id}")).json(&payload), true).await
     }
 
     pub async fn delete_scheduled_task(&self, id: &str) -> Result<Value> {
-        let req = self.request(Method::DELETE, &format!("/api/scheduled-tasks/{id}"));
-        run_on_tokio(async move {
-            let resp = req.send().await?.error_for_status()?;
-            Ok(resp.json().await?)
-        })
-        .await
+        self.send_once(self.request(Method::DELETE, &format!("/api/scheduled-tasks/{id}")), false).await
     }
 
     pub async fn run_scheduled_task(&self, id: &str) -> Result<Value> {
@@ -726,31 +546,19 @@ impl PiDaemonClient {
     }
 
     pub async fn mark_scheduled_run_seen(&self, id: &str, run_id: &str) -> Result<Value> {
-        self.post_json(
-            &format!("/api/scheduled-tasks/{id}/runs/{run_id}/seen"),
-            &json!({}),
-        )
-        .await
+        self.post_json(&format!("/api/scheduled-tasks/{id}/runs/{run_id}/seen"), &json!({})).await
     }
 
     pub async fn preview_scheduled_cron(&self, expr: &str, timezone: &str) -> Result<Value> {
-        self.post_json(
-            "/api/scheduled-tasks/preview",
-            &json!({ "expr": expr, "timezone": timezone }),
-        )
-        .await
+        self.post_json("/api/scheduled-tasks/preview", &json!({ "expr": expr, "timezone": timezone })).await
     }
 
     pub async fn takeover_scheduler(&self) -> Result<Value> {
-        self.post_json("/api/scheduled-tasks/scheduler/takeover", &json!({}))
-            .await
+        self.post_json("/api/scheduled-tasks/scheduler/takeover", &json!({})).await
     }
 
     pub fn scheduled_events_url(&self) -> String {
-        format!(
-            "{}/api/scheduled-tasks/events",
-            self.base_url.trim_end_matches('/')
-        )
+        format!("{}/api/scheduled-tasks/events", self.base_url.trim_end_matches('/'))
     }
 
     pub async fn get_artifacts(&self, query: Option<&str>) -> Result<Value> {
@@ -762,12 +570,12 @@ impl PiDaemonClient {
     }
 
     pub async fn get_artifact_item(&self, session_id: &str, identifier: &str) -> Result<Value> {
-        let path = format!(
+        self.get_json(&format!(
             "/api/artifacts/item?session={}&identifier={}",
             url_encode(session_id),
             url_encode(identifier)
-        );
-        self.get_json(&path).await
+        ))
+        .await
     }
 }
 
@@ -775,13 +583,8 @@ fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for byte in s.as_bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char);
-            }
-            _ => {
-                out.push('%');
-                out.push_str(&format!("{:02X}", byte));
-            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
     out
@@ -789,42 +592,33 @@ fn url_encode(s: &str) -> String {
 
 /// Strips a pasted chat endpoint and appends the API root's `/models` path.
 fn build_models_url(base: &str, api: &str) -> Result<String> {
-    let mut url = base.trim().to_string();
-    for suffix in [
-        "/chat/completions",
-        "/completions",
-        "/messages",
-        "/responses",
-        "/embeddings",
-        "/rerankings",
-        "/rerank",
-    ] {
+    let mut url = base.trim();
+    for suffix in ["/chat/completions", "/completions", "/messages", "/responses", "/embeddings", "/rerankings", "/rerank"] {
         if let Some(stripped) = url.strip_suffix(suffix) {
-            url = stripped.to_string();
+            url = stripped;
             break;
         }
     }
-    let url = url.trim_end_matches('/').to_string();
-    if url.to_lowercase().ends_with("/models") {
-        return Ok(url);
+    let url = url.trim_end_matches('/');
+    if url.to_ascii_lowercase().ends_with("/models") {
+        return Ok(url.to_string());
     }
-    let lower_tail = url.to_lowercase();
-    let has_version = lower_tail
+    let has_version = url
+        .to_ascii_lowercase()
         .rsplit('/')
         .next()
-        .map(|seg| {
+        .is_some_and(|seg| {
             let rest = seg.strip_prefix('v').unwrap_or("");
             let rest = rest.strip_suffix("beta").unwrap_or(rest);
             !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
-        })
-        .unwrap_or(false);
+        });
     let version_path = if has_version {
-        String::new()
+        ""
     } else {
         match api {
-            "anthropic-messages" => "/v1".to_string(),
-            "google-generative-ai" => "/v1beta".to_string(),
-            _ => String::new(),
+            "anthropic-messages" => "/v1",
+            "google-generative-ai" => "/v1beta",
+            _ => "",
         }
     };
     Ok(format!("{url}{version_path}/models"))
@@ -835,7 +629,7 @@ fn build_models_url(base: &str, api: &str) -> Result<String> {
 pub fn parse_models_list(payload: &Value) -> Vec<Value> {
     let items: Vec<&Value> = ["data", "models", "items", "results"]
         .iter()
-        .find_map(|key| payload.get(*key))
+        .find_map(|k| payload.get(*k))
         .map(|arr| match arr {
             Value::Array(a) => a.iter().collect(),
             Value::Object(o) => o.values().collect(),
@@ -843,26 +637,26 @@ pub fn parse_models_list(payload: &Value) -> Vec<Value> {
         })
         .unwrap_or_default();
 
+    let pick_u64 = |o: &serde_json::Map<String, Value>, keys: &[&str]| {
+        keys.iter().find_map(|k| o.get(*k).and_then(Value::as_u64))
+    };
+
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for item in items {
         let (raw_id, name) = match item {
             Value::String(s) => (s.trim().to_string(), None),
             Value::Object(o) => {
-                let id = o
-                    .get("id")
-                    .or_else(|| o.get("name"))
-                    .or_else(|| o.get("model"))
-                    .and_then(Value::as_str)
+                let id = ["id", "name", "model"]
+                    .iter()
+                    .find_map(|k| o.get(*k).and_then(Value::as_str))
                     .unwrap_or("")
                     .trim()
                     .trim_start_matches("models/")
                     .to_string();
-                let name = o
-                    .get("display_name")
-                    .or_else(|| o.get("displayName"))
-                    .or_else(|| o.get("name"))
-                    .and_then(Value::as_str)
+                let name = ["display_name", "displayName", "name"]
+                    .iter()
+                    .find_map(|k| o.get(*k).and_then(Value::as_str))
                     .map(str::to_string)
                     .filter(|n| !n.is_empty() && n != &id);
                 (id, name)
@@ -877,62 +671,79 @@ pub fn parse_models_list(payload: &Value) -> Vec<Value> {
         if let Some(name) = name {
             obj.insert("name".to_string(), json!(name));
         }
-
-        // Capabilities: reasoning/thinking, context window, max tokens, images
         if let Value::Object(o) = item {
-            let is_reasoning = o.get("supports_thinking").and_then(Value::as_bool)
-                .or_else(|| o.get("supports_reasoning").and_then(Value::as_bool))
-                .or_else(|| o.get("reasoning").and_then(Value::as_bool))
-                .or_else(|| o.get("thinking").and_then(Value::as_bool))
-                .unwrap_or(false);
-            if is_reasoning {
+            if ["supports_thinking", "supports_reasoning", "reasoning", "thinking"]
+                .iter()
+                .find_map(|k| o.get(*k).and_then(Value::as_bool))
+                .unwrap_or(false)
+            {
                 obj.insert("reasoning".to_string(), json!(true));
             }
-
-            let ctx = ["context_length", "max_context_length", "context_window", "contextWindow", "max_model_len"]
-                .iter()
-                .find_map(|k| o.get(*k))
-                .and_then(Value::as_u64);
-            if let Some(cw) = ctx {
+            if let Some(cw) = pick_u64(o, &["context_length", "max_context_length", "context_window", "contextWindow", "max_model_len"]) {
                 obj.insert("contextWindow".to_string(), json!(cw));
             }
-
-            let max_in = [
-                "max_input_tokens",
-                "maxInputTokens",
-                "maxInput",
-                "inputTokenLimit",
-                "max_prompt_tokens",
-            ]
-            .iter()
-            .find_map(|k| o.get(*k))
-            .and_then(Value::as_u64);
-            if let Some(mi) = max_in {
+            if let Some(mi) = pick_u64(o, &["max_input_tokens", "maxInputTokens", "maxInput", "inputTokenLimit", "max_prompt_tokens"]) {
                 obj.insert("maxInput".to_string(), json!(mi));
             }
-
-            let max_out = ["max_output_tokens", "max_completion_tokens", "maxTokens", "outputTokenLimit"]
-                .iter()
-                .find_map(|k| o.get(*k))
-                .and_then(Value::as_u64);
-            if let Some(mt) = max_out {
+            if let Some(mt) = pick_u64(o, &["max_output_tokens", "max_completion_tokens", "maxTokens", "outputTokenLimit"]) {
                 obj.insert("maxTokens".to_string(), json!(mt));
             }
-
-            let has_image = o.get("supports_images").and_then(Value::as_bool).unwrap_or(false);
-            if has_image {
+            if o.get("supports_images").and_then(Value::as_bool).unwrap_or(false) {
                 obj.insert("input".to_string(), json!(["text", "image"]));
             }
         }
-
         out.push(Value::Object(obj));
     }
     out.sort_by(|a, b| {
-        let ka = a.get("id").and_then(Value::as_str).unwrap_or("").to_lowercase();
-        let kb = b.get("id").and_then(Value::as_str).unwrap_or("").to_lowercase();
-        ka.cmp(&kb)
+        let key = |v: &Value| v.get("id").and_then(Value::as_str).unwrap_or("").to_lowercase();
+        key(a).cmp(&key(b))
     });
     out
+}
+
+/// Resolves the token used to probe a provider's model list (`$ENV` -> literal -> stored).
+pub fn resolve_provider_key(provider: &Value, provider_name: &str) -> Option<String> {
+    if let Some(raw) = provider.get("apiKey").and_then(Value::as_str).map(str::trim) {
+        if let Some(var) = raw.strip_prefix('$') {
+            let name = var.trim_start_matches('{').trim_end_matches('}');
+            if let Ok(value) = std::env::var(name) {
+                if !value.trim().is_empty() {
+                    return Some(value.trim().to_string());
+                }
+            }
+        } else if !raw.is_empty() && !raw.starts_with('!') {
+            return Some(raw.to_string());
+        }
+    }
+    (!provider_name.is_empty()).then(|| stored_credential_key(provider_name)).flatten()
+}
+
+fn stored_credential_key(provider_name: &str) -> Option<String> {
+    let agent_dir = crate::client::native_index::user_home().join(".pi").join("agent");
+    let read_json = |file: &str| {
+        std::fs::read_to_string(agent_dir.join(file))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    };
+    if let Some(key) = read_json("models.json")
+        .as_ref()
+        .and_then(|v| v.get("providers")?.get(provider_name)?.get("apiKey")?.as_str())
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && !k.starts_with('$') && !k.starts_with('!'))
+    {
+        return Some(key.to_string());
+    }
+    read_json("auth.json")
+        .as_ref()
+        .and_then(|v| v.get(provider_name))
+        .and_then(|e| {
+            ["key", "apiKey", "access", "accessToken"]
+                .iter()
+                .find_map(|k| e.get(*k).and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(String::from)
 }
 
 #[cfg(test)]
@@ -941,32 +752,15 @@ mod discovery_tests {
 
     #[test]
     fn builds_models_url_per_api() {
+        assert_eq!(build_models_url("https://api.openai.com/v1", "openai-completions").unwrap(), "https://api.openai.com/v1/models");
+        assert_eq!(build_models_url("https://api.anthropic.com", "anthropic-messages").unwrap(), "https://api.anthropic.com/v1/models");
+        assert_eq!(build_models_url("https://api.anthropic.com/v1", "anthropic-messages").unwrap(), "https://api.anthropic.com/v1/models");
         assert_eq!(
-            build_models_url("https://api.openai.com/v1", "openai-completions").unwrap(),
-            "https://api.openai.com/v1/models"
-        );
-        assert_eq!(
-            build_models_url("https://api.anthropic.com", "anthropic-messages").unwrap(),
-            "https://api.anthropic.com/v1/models"
-        );
-        assert_eq!(
-            build_models_url("https://api.anthropic.com/v1", "anthropic-messages").unwrap(),
-            "https://api.anthropic.com/v1/models"
-        );
-        assert_eq!(
-            build_models_url("https://generativelanguage.googleapis.com", "google-generative-ai")
-                .unwrap(),
+            build_models_url("https://generativelanguage.googleapis.com", "google-generative-ai").unwrap(),
             "https://generativelanguage.googleapis.com/v1beta/models"
         );
-        // A pasted chat endpoint is stripped before /models is appended.
-        assert_eq!(
-            build_models_url("https://host/v1/chat/completions", "openai-completions").unwrap(),
-            "https://host/v1/models"
-        );
-        assert_eq!(
-            build_models_url("http://127.0.0.1:8045", "openai-responses").unwrap(),
-            "http://127.0.0.1:8045/models"
-        );
+        assert_eq!(build_models_url("https://host/v1/chat/completions", "openai-completions").unwrap(), "https://host/v1/models");
+        assert_eq!(build_models_url("http://127.0.0.1:8045", "openai-responses").unwrap(), "http://127.0.0.1:8045/models");
     }
 
     #[test]
@@ -974,11 +768,7 @@ mod discovery_tests {
         for preset in crate::provider_catalog::all() {
             let url = build_models_url(preset.base_url, preset.api)
                 .unwrap_or_else(|e| panic!("{}: {e}", preset.id));
-            assert!(
-                url.ends_with("/models"),
-                "{} produced unexpected model URL {url}",
-                preset.id
-            );
+            assert!(url.ends_with("/models"), "{} produced unexpected model URL {url}", preset.id);
         }
     }
 
@@ -986,24 +776,14 @@ mod discovery_tests {
     fn resolves_env_and_literal_keys_for_probing() {
         // SAFETY: single-threaded test setup, no other thread reads the environment.
         unsafe { std::env::set_var("PI_GPUI_TEST_KEY", "sk-test-123") };
-        let env_ref = serde_json::json!({ "apiKey": "$PI_GPUI_TEST_KEY" });
-        assert_eq!(
-            resolve_provider_key(&env_ref, "unused"),
-            Some("sk-test-123".to_string())
-        );
-        let literal = serde_json::json!({ "apiKey": "sk-literal" });
-        assert_eq!(
-            resolve_provider_key(&literal, "unused"),
-            Some("sk-literal".to_string())
-        );
-        // A shell reference is never executed by the client.
-        let shell = serde_json::json!({ "apiKey": "!echo secret" });
-        assert_eq!(resolve_provider_key(&shell, ""), None);
+        assert_eq!(resolve_provider_key(&json!({ "apiKey": "$PI_GPUI_TEST_KEY" }), "unused"), Some("sk-test-123".to_string()));
+        assert_eq!(resolve_provider_key(&json!({ "apiKey": "sk-literal" }), "unused"), Some("sk-literal".to_string()));
+        assert_eq!(resolve_provider_key(&json!({ "apiKey": "!echo secret" }), ""), None);
     }
 
     #[test]
     fn parses_capabilities_from_model_list() {
-        let payload = serde_json::json!({
+        let payload = json!({
             "data": [{
                 "id": "claude-opus-4-6",
                 "display_name": "Claude Opus 4.6",
@@ -1021,99 +801,23 @@ mod discovery_tests {
         assert_eq!(m["reasoning"], true);
         assert_eq!(m["contextWindow"], 250000);
         assert_eq!(m["maxTokens"], 64000);
-        assert_eq!(m["input"], serde_json::json!(["text", "image"]));
+        assert_eq!(m["input"], json!(["text", "image"]));
     }
 
     #[test]
     fn parses_openai_anthropic_and_google_lists() {
-        let openai = serde_json::json!({ "data": [{ "id": "m-2" }, { "id": "m-1" }] });
-        let parsed = parse_models_list(&openai);
+        let parsed = parse_models_list(&json!({ "data": [{ "id": "m-2" }, { "id": "m-1" }] }));
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0]["id"], "m-1");
 
-        let anthropic = serde_json::json!({
-            "data": [{ "id": "claude-x", "display_name": "Claude X" }]
-        });
-        let parsed = parse_models_list(&anthropic);
-        assert_eq!(parsed[0]["display_name".to_string()], serde_json::Value::Null);
+        let parsed = parse_models_list(&json!({ "data": [{ "id": "claude-x", "display_name": "Claude X" }] }));
+        assert_eq!(parsed[0]["display_name".to_string()], Value::Null);
         assert_eq!(parsed[0]["name"], "Claude X");
 
-        let google = serde_json::json!({
-            "models": [{ "name": "models/gemini-2", "displayName": "Gemini 2" }]
-        });
-        let parsed = parse_models_list(&google);
+        let parsed = parse_models_list(&json!({ "models": [{ "name": "models/gemini-2", "displayName": "Gemini 2" }] }));
         assert_eq!(parsed[0]["id"], "gemini-2");
         assert_eq!(parsed[0]["name"], "Gemini 2");
     }
-}
-
-/// Resolves the token used to probe a provider's model list.
-///
-/// Order mirrors pi: a models.json `$ENV` reference (read from the environment),
-/// then a literal `apiKey` when the file was written locally, then pi's own
-/// `~/.pi/agent/auth.json` entry for that provider (api_key `key`, or an OAuth
-/// `access` token). `!command` references are deliberately not executed here.
-pub fn resolve_provider_key(provider: &Value, provider_name: &str) -> Option<String> {
-    let declared = provider.get("apiKey").and_then(Value::as_str);
-    if let Some(raw) = declared {
-        let raw = raw.trim();
-        if let Some(var) = raw.strip_prefix('$') {
-            let name = var.trim_start_matches('{').trim_end_matches('}');
-            if let Ok(value) = std::env::var(name) {
-                if !value.trim().is_empty() {
-                    return Some(value.trim().to_string());
-                }
-            }
-        } else if !raw.is_empty() && !raw.starts_with('!') {
-            return Some(raw.to_string());
-        }
-    }
-    if provider_name.is_empty() {
-        return None;
-    }
-    stored_credential_key(provider_name)
-}
-
-/// Reads a provider credential from pi's credential store.
-fn stored_credential_key(provider_name: &str) -> Option<String> {
-    let home = crate::client::native_index::user_home();
-    // 1. Check ~/.pi/agent/models.json directly for unredacted provider apiKey!
-    let models_path = home.join(".pi").join("agent").join("models.json");
-    if let Ok(raw) = std::fs::read_to_string(&models_path) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-            if let Some(key) = parsed
-                .get("providers")
-                .and_then(|p| p.get(provider_name))
-                .and_then(|p| p.get("apiKey"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|k| !k.is_empty() && !k.starts_with('$') && !k.starts_with('!'))
-            {
-                return Some(key.to_string());
-            }
-        }
-    }
-
-    // 2. Check ~/.pi/agent/auth.json for OAuth or CLI-stored API keys!
-    let auth_path = home.join(".pi").join("agent").join("auth.json");
-    if let Ok(raw) = std::fs::read_to_string(&auth_path) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-            if let Some(entry) = parsed.get(provider_name) {
-                if let Some(key) = entry
-                    .get("key")
-                    .or_else(|| entry.get("apiKey"))
-                    .or_else(|| entry.get("access"))
-                    .or_else(|| entry.get("accessToken"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|k| !k.is_empty())
-                {
-                    return Some(key.to_string());
-                }
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1122,19 +826,17 @@ mod live_antigravity_discovery_test {
 
     #[test]
     fn probes_antigravity_manager_with_stored_key() {
-        let home = crate::client::native_index::user_home();
-        let models_path = home.join(".pi").join("agent").join("models.json");
+        let models_path = crate::client::native_index::user_home().join(".pi").join("agent").join("models.json");
         let Ok(raw) = std::fs::read_to_string(&models_path) else { return; };
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else { return; };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else { return; };
         let Some(provider) = parsed.get("providers").and_then(|p| p.get("antigravity")) else { return; };
 
         let key = resolve_provider_key(provider, "antigravity");
         assert!(key.is_some(), "antigravity apiKey should be found in models.json: {key:?}");
         assert_eq!(key.as_deref(), Some("sk-dcd0bdc0b8f24465a7c9e991299c4cdc"));
 
-        // Only run the live network probe if 8045 is currently listening
         let addr: std::net::SocketAddr = "127.0.0.1:8045".parse().unwrap();
-        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_err() {
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err() {
             return;
         }
 
@@ -1142,16 +844,12 @@ mod live_antigravity_discovery_test {
         let (tx, rx) = smol::channel::bounded(1);
         let prov = provider.clone();
         tokio_runtime().spawn(async move {
-            let res = client.discover_models_from_provider("antigravity", &prov).await;
-            let _ = tx.send(res).await;
+            let _ = tx.send(client.discover_models_from_provider("antigravity", &prov).await).await;
         });
-        let result = smol::block_on(rx.recv()).unwrap();
-        assert!(result.is_ok(), "discovery should succeed: {:?}", result.err());
-        let payload = result.unwrap();
+        let payload = smol::block_on(rx.recv()).unwrap().expect("discovery should succeed");
         let models = payload["models"].as_array().expect("models array");
         assert!(!models.is_empty(), "should discover models from 8045");
-        let first = &models[0];
-        eprintln!("[test] discovered {} models from 8045! first={:?}", models.len(), first);
+        eprintln!("[test] discovered {} models from 8045! first={:?}", models.len(), &models[0]);
         assert!(models.iter().any(|m| m["reasoning"] == true), "should discover reasoning capabilities");
     }
 }

@@ -1,4 +1,4 @@
-use crate::client::types::{ChatFontSize, SendShortcut};
+use crate::client::types::SendShortcut;
 use crate::i18n::AppLocale;
 use gpui_kit::component::theme::{Theme, ThemeConfig, ThemeMode, ThemeSet};
 use gpui_kit::{App, SharedString};

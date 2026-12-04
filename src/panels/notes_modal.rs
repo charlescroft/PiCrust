@@ -38,16 +38,14 @@ pub struct NotesModal {
 
 impl NotesModal {
     pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let locale = app_state.read(cx).locale;
+        let (locale, last_cwd) = {
+            let st = app_state.read(cx);
+            (st.locale, st.active_cwd.clone())
+        };
         let title_ph = tr(locale, "notes.titlePlaceholder");
         let body_ph = tr(locale, "notes.bodyPlaceholder");
         let title_input = cx.new(|cx| InputState::new(window, cx).placeholder(title_ph));
-        let body_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(14)
-                .placeholder(body_ph)
-        });
-        let last_cwd = app_state.read(cx).active_cwd.clone();
+        let body_input = cx.new(|cx| TextareaState::new(window, cx).rows(14).placeholder(body_ph));
         let mut this = Self {
             app_state,
             scope: NoteScope::Global,
@@ -65,61 +63,52 @@ impl NotesModal {
         this
     }
 
+    fn set_inputs(&mut self, title: &str, body: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.title_input.update(cx, |s, cx| s.set_value(title, window, cx));
+        self.body_input.update(cx, |s, cx| s.set_value(body, window, cx));
+    }
+
+    fn stop_resize(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.resizing.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn reload_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let st = self.app_state.read(cx);
-        let cwd = st.active_cwd.clone();
-        let kind = st.active_workspace_kind;
+        let (cwd, kind) = {
+            let st = self.app_state.read(cx);
+            (st.active_cwd.clone(), st.active_workspace_kind)
+        };
         self.last_cwd = cwd.clone();
         self.notes = list_notes(self.scope, &cwd, kind);
         if let Some(first) = self.notes.first().cloned() {
-            if self
-                .selected_path
-                .as_ref()
-                .is_none_or(|p| !self.notes.iter().any(|n| &n.path == p))
-            {
+            if self.selected_path.as_ref().is_none_or(|p| !self.notes.iter().any(|n| &n.path == p)) {
                 self.select_note(&first, window, cx);
             }
         } else {
             self.selected_path = None;
-            self.title_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.body_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.set_inputs("", "", window, cx);
         }
     }
 
     fn select_note(&mut self, entry: &NoteEntry, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_path = Some(entry.path.clone());
         let body = read_note(&entry.path).unwrap_or_default();
-        self.title_input
-            .update(cx, |s, cx| s.set_value(&entry.name, window, cx));
-        self.body_input
-            .update(cx, |s, cx| s.set_value(&body, window, cx));
+        self.set_inputs(&entry.name, &body, window, cx);
     }
 
     fn create_new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let st = self.app_state.read(cx);
-        let Some(dir) = notes_dir(self.scope, &st.active_cwd, st.active_workspace_kind) else {
-            return;
-        };
-        let mut idx = 1usize;
-        let path = loop {
-            let candidate = dir.join(format!("untitled-{idx}.md"));
-            if !candidate.exists() {
-                break candidate;
-            }
-            idx += 1;
-        };
+        let Some(dir) = notes_dir(self.scope, &st.active_cwd, st.active_workspace_kind) else { return; };
+        let idx = (1usize..).find(|i| !dir.join(format!("untitled-{i}.md")).exists()).unwrap_or(1);
         let title = format!("untitled-{idx}");
+        let path = dir.join(format!("{title}.md"));
         let initial = format!("# {title}\n\n");
         if save_note(&path, &initial).is_ok() {
-            self.selected_path = Some(path.clone());
+            self.selected_path = Some(path);
             self.edit_mode = true;
             self.reload_list(window, cx);
-            self.title_input
-                .update(cx, |s, cx| s.set_value(&title, window, cx));
-            self.body_input
-                .update(cx, |s, cx| s.set_value(&initial, window, cx));
+            self.set_inputs(&title, &initial, window, cx);
         }
         cx.notify();
     }
@@ -127,48 +116,32 @@ impl NotesModal {
     fn save_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let st = self.app_state.read(cx);
         let locale = st.locale;
-        let Some(dir) = notes_dir(self.scope, &st.active_cwd, st.active_workspace_kind) else {
-            return;
-        };
-        let raw_title = self.title_input.read(cx).value().to_string();
-        let safe_name = sanitize_note_filename(&raw_title);
-        let target_path = dir.join(&safe_name);
+        let Some(dir) = notes_dir(self.scope, &st.active_cwd, st.active_workspace_kind) else { return; };
+        let target_path = dir.join(sanitize_note_filename(&self.title_input.read(cx).value()));
         let body = self.body_input.read(cx).value().to_string();
         match save_note(&target_path, &body) {
             Ok(()) => {
-                if let Some(old_path) = self.selected_path.as_ref() {
-                    if old_path != &target_path {
-                        let _ = delete_note(old_path);
-                    }
+                if let Some(old_path) = self.selected_path.as_ref().filter(|p| *p != &target_path) {
+                    let _ = delete_note(old_path);
                 }
                 self.selected_path = Some(target_path);
                 self.reload_list(window, cx);
-                self.app_state.update(cx, |s, cx| {
-                    s.show_success_toast(tr(locale, "notes.saved"), cx);
-                });
+                self.app_state.update(cx, |s, cx| s.show_success_toast(tr(locale, "notes.saved"), cx));
             }
-            Err(err) => {
-                self.app_state.update(cx, |s, cx| s.show_error_toast(err, cx));
-            }
+            Err(err) => self.app_state.update(cx, |s, cx| s.show_error_toast(err, cx)),
         }
         cx.notify();
     }
 
     fn delete_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = self.app_state.read(cx).locale;
-        let Some(path) = self.selected_path.take() else {
-            return;
-        };
+        let Some(path) = self.selected_path.take() else { return; };
         match delete_note(&path) {
             Ok(()) => {
                 self.reload_list(window, cx);
-                self.app_state.update(cx, |s, cx| {
-                    s.show_success_toast(tr(locale, "notes.deleted"), cx);
-                });
+                self.app_state.update(cx, |s, cx| s.show_success_toast(tr(locale, "notes.deleted"), cx));
             }
-            Err(err) => {
-                self.app_state.update(cx, |s, cx| s.show_error_toast(err, cx));
-            }
+            Err(err) => self.app_state.update(cx, |s, cx| s.show_error_toast(err, cx)),
         }
         cx.notify();
     }
@@ -177,18 +150,13 @@ impl NotesModal {
         if self.edit_mode {
             self.save_current(window, cx);
         }
-        let Some(path) = self.selected_path.clone() else {
-            return;
-        };
-        let st = self.app_state.read(cx);
+        let Some(path) = self.selected_path.clone() else { return; };
+        let cwd = self.app_state.read(cx).active_cwd.clone();
         let mention = match self.scope {
-            NoteScope::Project => {
-                if let Ok(rel) = path.strip_prefix(&st.active_cwd) {
-                    format!("@{} ", rel.to_string_lossy().replace('\\', "/"))
-                } else {
-                    format!("@{} ", path.display())
-                }
-            }
+            NoteScope::Project => path
+                .strip_prefix(&cwd)
+                .map(|r| format!("@{} ", r.to_string_lossy().replace('\\', "/")))
+                .unwrap_or_else(|_| format!("@{} ", path.display())),
             NoteScope::Global => format!("@{} ", path.display()),
         };
         self.app_state.update(cx, |s, cx| {
@@ -200,10 +168,15 @@ impl NotesModal {
 
 impl Render for NotesModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let st = self.app_state.read(cx);
-        let locale = st.locale;
-        let proj_ok = project_notes_available(st.active_workspace_kind, &st.active_cwd);
-        if st.active_cwd != self.last_cwd {
+        let (locale, proj_ok, cwd_changed) = {
+            let st = self.app_state.read(cx);
+            (
+                st.locale,
+                project_notes_available(st.active_workspace_kind, &st.active_cwd),
+                st.active_cwd != self.last_cwd,
+            )
+        };
+        if cwd_changed {
             self.reload_list(window, cx);
         }
         if self.scope == NoteScope::Project && !proj_ok {
@@ -212,19 +185,20 @@ impl Render for NotesModal {
         }
 
         let app_close = self.app_state.clone();
-        let active_idx = if self.scope == NoteScope::Global { 0 } else { 1 };
+        let app_close_btn = self.app_state.clone();
+        let active_idx = usize::from(self.scope != NoteScope::Global);
         let body_md = self.body_input.read(cx).value().to_string();
         let selected_path_str = self
             .selected_path
             .as_ref()
             .map(|p| {
                 if self.scope == NoteScope::Project {
-                    p.strip_prefix(&self.last_cwd)
-                        .map(|r| r.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| p.to_string_lossy().into_owned())
+                    p.strip_prefix(&self.last_cwd).unwrap_or(p)
                 } else {
-                    p.to_string_lossy().into_owned()
+                    p.as_path()
                 }
+                .to_string_lossy()
+                .into_owned()
             })
             .unwrap_or_default();
 
@@ -236,47 +210,171 @@ impl Render for NotesModal {
         let editor_h = (cur_h - 190.0).max(200.0);
         let body_md_for_copy = body_md.clone();
 
+        let note_list_items: Vec<_> = if self.notes.is_empty() {
+            vec![div()
+                .px_2().py_3().text_xs().text_color(cx.theme().muted_foreground)
+                .child(tr(locale, "notes.empty"))
+                .into_any_element()]
+        } else {
+            self.notes.iter().enumerate().map(|(idx, note)| {
+                let is_sel = self.selected_path.as_ref() == Some(&note.path);
+                let n_clone = note.clone();
+                div()
+                    .id(("note-item", idx))
+                    .px_2p5().py_1p5().rounded_md().cursor_pointer().text_xs().truncate()
+                    .bg(if is_sel { cx.theme().accent } else { cx.theme().background.opacity(0.0) })
+                    .text_color(if is_sel { cx.theme().accent_foreground } else { cx.theme().foreground })
+                    .hover(|s| s.bg(cx.theme().accent.opacity(0.6)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_note(&n_clone, window, cx);
+                        cx.notify();
+                    }))
+                    .child(SharedString::from(note.name.clone()))
+                    .into_any_element()
+            }).collect()
+        };
+
+        let header = h_flex()
+            .w_full().px_4().py_2p5().border_b_1().border_color(cx.theme().border)
+            .items_center().justify_between()
+            .child(
+                h_flex()
+                    .items_center().gap_3()
+                    .child(div().text_sm().font_semibold().text_color(cx.theme().foreground).child(tr(locale, "notes.title")))
+                    .child(
+                        TabBar::new("notes-scope-tabs")
+                            .segmented().small().selected_index(active_idx)
+                            .on_click(cx.listener(|this, idx: &usize, window, cx| {
+                                let next = if *idx == 1 { NoteScope::Project } else { NoteScope::Global };
+                                if next == NoteScope::Project {
+                                    let st = this.app_state.read(cx);
+                                    if !project_notes_available(st.active_workspace_kind, &st.active_cwd) {
+                                        window.push_notification(Notification::info(tr(st.locale, "notes.noProject")), cx);
+                                        return;
+                                    }
+                                }
+                                this.scope = next;
+                                this.edit_mode = false;
+                                this.reload_list(window, cx);
+                                cx.notify();
+                            }))
+                            .child(Tab::new().label(tr(locale, "notes.globalTab")))
+                            .child(Tab::new().label(tr(locale, "notes.projectTab")).disabled(!proj_ok)),
+                    ),
+            )
+            .child(
+                Button::new("notes-close-btn")
+                    .ghost().small().h(px(26.)).w(px(26.)).icon(IconName::Close)
+                    .on_click(move |_, _, cx| app_close_btn.update(cx, |s, cx| s.close_notes_modal(cx))),
+            );
+
+        let content_pane = v_flex()
+            .flex_1().min_w_0().h_full()
+            .child(
+                h_flex()
+                    .w_full().px_3().py_2().border_b_1().border_color(cx.theme().border)
+                    .items_center().justify_between().gap_2()
+                    .child(div().flex_1().min_w_0().child(if self.edit_mode {
+                        Input::new(&self.title_input).small().into_any_element()
+                    } else {
+                        div()
+                            .text_sm().font_medium().truncate().text_color(cx.theme().foreground)
+                            .child(SharedString::from(self.title_input.read(cx).value().to_string()))
+                            .into_any_element()
+                    }))
+                    .child(
+                        TabBar::new("notes-mode-tabs")
+                            .segmented().small().selected_index(usize::from(self.edit_mode))
+                            .on_click(cx.listener(|this, idx: &usize, window, cx| {
+                                let want_edit = *idx == 1;
+                                if !want_edit && this.edit_mode {
+                                    this.save_current(window, cx);
+                                }
+                                this.edit_mode = want_edit;
+                                cx.notify();
+                            }))
+                            .child(Tab::new().label(tr(locale, "notes.preview")))
+                            .child(Tab::new().label(tr(locale, "notes.edit"))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("notes-content-scroll")
+                    .flex_1().min_h_0().overflow_y_scroll().p_3()
+                    .context_menu(move |menu, _, _| {
+                        let copy_text = body_md_for_copy.clone();
+                        let has_copy = !copy_text.trim().is_empty();
+                        menu.item(
+                            PopupMenuItem::new(tr(locale, "chat.copy"))
+                                .icon(IconName::Copy)
+                                .disabled(!has_copy)
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                                    window.push_notification(Notification::success(tr(locale, "common.copied")), cx);
+                                }),
+                        )
+                    })
+                    .child(if self.edit_mode {
+                        Textarea::new(&self.body_input).h(px(editor_h)).into_any_element()
+                    } else if body_md.trim().is_empty() {
+                        div().text_xs().text_color(cx.theme().muted_foreground).child(tr(locale, "notes.empty")).into_any_element()
+                    } else {
+                        TextView::markdown("notes-md-preview", body_md).selectable(true).into_any_element()
+                    }),
+            );
+
+        let footer = h_flex()
+            .w_full().px_4().py_2p5().border_t_1().border_color(cx.theme().border)
+            .items_center().justify_between().gap_3()
+            .child(
+                div()
+                    .flex_1().min_w_0().text_xs().truncate().text_color(cx.theme().muted_foreground)
+                    .child(SharedString::from(selected_path_str)),
+            )
+            .child(
+                h_flex()
+                    .gap_2().flex_shrink_0()
+                    .child(
+                        Button::new("notes-delete-btn")
+                            .danger().small().h(px(28.)).label(tr(locale, "notes.delete"))
+                            .disabled(self.selected_path.is_none())
+                            .on_click(cx.listener(|this, _, window, cx| this.delete_current(window, cx))),
+                    )
+                    .when(self.edit_mode, |el| {
+                        el.child(
+                            Button::new("notes-save-btn")
+                                .outline().small().h(px(28.)).label(tr(locale, "notes.save"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_current(window, cx);
+                                    this.edit_mode = false;
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("notes-insert-btn")
+                            .primary().small().h(px(28.)).label(tr(locale, "notes.insertRef"))
+                            .disabled(self.selected_path.is_none())
+                            .on_click(cx.listener(|this, _, window, cx| this.insert_reference(window, cx))),
+                    ),
+            );
+
         div()
             .id("notes-modal-overlay")
-            .absolute()
-            .inset_0()
-            .occlude()
+            .absolute().inset_0().occlude()
             .bg(cx.theme().background.opacity(0.65))
-            .flex()
-            .items_center()
-            .justify_center()
+            .flex().items_center().justify_center()
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                if let Some((start_x, start_y, start_w, start_h)) = this.resizing {
-                    if ev.pressed_button != Some(MouseButton::Left) {
-                        this.resizing = None;
-                        cx.notify();
-                        return;
-                    }
-                    let dx = f32::from(ev.position.x) - start_x;
-                    let dy = f32::from(ev.position.y) - start_y;
-                    this.modal_width = (start_w + dx * 2.0).clamp(560.0, max_w);
-                    this.modal_height = (start_h + dy * 2.0).clamp(380.0, max_h);
-                    cx.notify();
+                let Some((sx, sy, sw, sh)) = this.resizing else { return; };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.resizing = None;
+                } else {
+                    this.modal_width = (sw + (f32::from(ev.position.x) - sx) * 2.0).clamp(560.0, max_w);
+                    this.modal_height = (sh + (f32::from(ev.position.y) - sy) * 2.0).clamp(380.0, max_h);
                 }
+                cx.notify();
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.resizing.is_some() {
-                        this.resizing = None;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.resizing.is_some() {
-                        this.resizing = None;
-                        cx.notify();
-                    }
-                }),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::stop_resize))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::stop_resize))
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 cx.stop_propagation();
                 app_close.update(cx, |s, cx| s.close_notes_modal(cx));
@@ -284,364 +382,45 @@ impl Render for NotesModal {
             .child(
                 v_flex()
                     .id("notes-modal-card")
-                    .relative()
-                    .w(px(cur_w))
-                    .h(px(cur_h))
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    .shadow_lg()
-                    .overflow_hidden()
+                    .relative().w(px(cur_w)).h(px(cur_h)).rounded_lg().border_1()
+                    .border_color(cx.theme().border).bg(cx.theme().background)
+                    .shadow_lg().overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // Header
+                    .child(header)
                     .child(
                         h_flex()
-                            .w_full()
-                            .px_4()
-                            .py_2p5()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(cx.theme().foreground)
-                                            .child(tr(locale, "notes.title")),
-                                    )
-                                    .child(
-                                        TabBar::new("notes-scope-tabs")
-                                            .segmented()
-                                            .small()
-                                            .selected_index(active_idx)
-                                            .on_click(cx.listener(|this, idx: &usize, window, cx| {
-                                                let next = if *idx == 1 {
-                                                    NoteScope::Project
-                                                } else {
-                                                    NoteScope::Global
-                                                };
-                                                if next == NoteScope::Project {
-                                                    let st = this.app_state.read(cx);
-                                                    if !project_notes_available(
-                                                        st.active_workspace_kind,
-                                                        &st.active_cwd,
-                                                    ) {
-                                                        window.push_notification(
-                                                            Notification::info(tr(
-                                                                st.locale,
-                                                                "notes.noProject",
-                                                            )),
-                                                            cx,
-                                                        );
-                                                        return;
-                                                    }
-                                                }
-                                                this.scope = next;
-                                                this.edit_mode = false;
-                                                this.reload_list(window, cx);
-                                                cx.notify();
-                                            }))
-                                            .child(Tab::new().label(tr(locale, "notes.globalTab")))
-                                            .child(
-                                                Tab::new()
-                                                    .label(tr(locale, "notes.projectTab"))
-                                                    .disabled(!proj_ok),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                Button::new("notes-close-btn")
-                                    .ghost()
-                                    .small()
-                                    .h(px(26.))
-                                    .w(px(26.))
-                                    .icon(IconName::Close)
-                                    .on_click({
-                                        let app = self.app_state.clone();
-                                        move |_, _, cx| {
-                                            app.update(cx, |s, cx| s.close_notes_modal(cx));
-                                        }
-                                    }),
-                            ),
-                    )
-                    // Body: left list + right single content area
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
+                            .flex_1().min_h_0().w_full()
                             .child(
                                 v_flex()
-                                    .w(px(200.))
-                                    .h_full()
-                                    .flex_shrink_0()
-                                    .border_r_1()
-                                    .border_color(cx.theme().border)
+                                    .w(px(200.)).h_full().flex_shrink_0()
+                                    .border_r_1().border_color(cx.theme().border)
                                     .bg(cx.theme().secondary.opacity(0.25))
                                     .child(
                                         div().p_2().child(
                                             Button::new("notes-new-btn")
-                                                .outline()
-                                                .small()
-                                                .w_full()
-                                                .h(px(28.))
+                                                .outline().small().w_full().h(px(28.))
                                                 .label(tr(locale, "notes.new"))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.create_new_note(window, cx);
-                                                })),
+                                                .on_click(cx.listener(|this, _, window, cx| this.create_new_note(window, cx))),
                                         ),
                                     )
                                     .child(
                                         v_flex()
                                             .id("notes-list-scroll")
-                                            .flex_1()
-                                            .min_h_0()
-                                            .overflow_y_scroll()
-                                            .px_2()
-                                            .pb_2()
-                                            .gap_1()
-                                            .children(if self.notes.is_empty() {
-                                                vec![div()
-                                                    .px_2()
-                                                    .py_3()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(tr(locale, "notes.empty"))
-                                                    .into_any_element()]
-                                            } else {
-                                                self.notes
-                                                    .iter()
-                                                    .enumerate()
-                                                    .map(|(idx, note)| {
-                                                        let is_sel = self.selected_path.as_ref()
-                                                            == Some(&note.path);
-                                                        let n_clone = note.clone();
-                                                        div()
-                                                            .id(("note-item", idx))
-                                                            .px_2p5()
-                                                            .py_1p5()
-                                                            .rounded_md()
-                                                            .cursor_pointer()
-                                                            .text_xs()
-                                                            .truncate()
-                                                            .bg(if is_sel {
-                                                                cx.theme().accent
-                                                            } else {
-                                                                cx.theme().background.opacity(0.0)
-                                                            })
-                                                            .text_color(if is_sel {
-                                                                cx.theme().accent_foreground
-                                                            } else {
-                                                                cx.theme().foreground
-                                                            })
-                                                            .hover(|s| {
-                                                                s.bg(cx.theme().accent.opacity(0.6))
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.select_note(
-                                                                        &n_clone, window, cx,
-                                                                    );
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(SharedString::from(
-                                                                note.name.clone(),
-                                                            ))
-                                                            .into_any_element()
-                                                    })
-                                                    .collect()
-                                            }),
+                                            .flex_1().min_h_0().overflow_y_scroll().px_2().pb_2().gap_1()
+                                            .children(note_list_items),
                                     ),
                             )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .px_3()
-                                            .py_2()
-                                            .border_b_1()
-                                            .border_color(cx.theme().border)
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div().flex_1().min_w_0().child(if self.edit_mode {
-                                                    Input::new(&self.title_input)
-                                                        .small()
-                                                        .into_any_element()
-                                                } else {
-                                                    div()
-                                                        .text_sm()
-                                                        .font_medium()
-                                                        .truncate()
-                                                        .text_color(cx.theme().foreground)
-                                                        .child(SharedString::from(
-                                                            self.title_input
-                                                                .read(cx)
-                                                                .value()
-                                                                .to_string(),
-                                                        ))
-                                                        .into_any_element()
-                                                }),
-                                            )
-                                            .child(
-                                                TabBar::new("notes-mode-tabs")
-                                                    .segmented()
-                                                    .small()
-                                                    .selected_index(if self.edit_mode { 1 } else { 0 })
-                                                    .on_click(cx.listener(
-                                                        |this, idx: &usize, window, cx| {
-                                                            let want_edit = *idx == 1;
-                                                            if !want_edit && this.edit_mode {
-                                                                this.save_current(window, cx);
-                                                            }
-                                                            this.edit_mode = want_edit;
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child(Tab::new().label(tr(locale, "notes.preview")))
-                                                    .child(Tab::new().label(tr(locale, "notes.edit"))),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("notes-content-scroll")
-                                            .flex_1()
-                                            .min_h_0()
-                                            .overflow_y_scroll()
-                                            .p_3()
-                                            .context_menu(move |menu, _, _| {
-                                                let copy_text = body_md_for_copy.clone();
-                                                let has_copy = !copy_text.trim().is_empty();
-                                                menu.item(
-                                                    PopupMenuItem::new(tr(locale, "chat.copy"))
-                                                        .icon(IconName::Copy)
-                                                        .disabled(!has_copy)
-                                                        .on_click(move |_, window, cx| {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    copy_text.clone(),
-                                                                ),
-                                                            );
-                                                            window.push_notification(
-                                                                Notification::success(tr(
-                                                                    locale,
-                                                                    "common.copied",
-                                                                )),
-                                                                cx,
-                                                            );
-                                                        }),
-                                                )
-                                            })
-                                            .child(if self.edit_mode {
-                                                Textarea::new(&self.body_input)
-                                                    .h(px(editor_h))
-                                                    .into_any_element()
-                                            } else if body_md.trim().is_empty() {
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(tr(locale, "notes.empty"))
-                                                    .into_any_element()
-                                            } else {
-                                                TextView::markdown("notes-md-preview", body_md)
-                                                    .selectable(true)
-                                                    .into_any_element()
-                                            }),
-                                    ),
-                            ),
+                            .child(content_pane),
                     )
-                    // Footer
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .px_4()
-                            .py_2p5()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(SharedString::from(selected_path_str)),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .flex_shrink_0()
-                                    .child(
-                                        Button::new("notes-delete-btn")
-                                            .danger()
-                                            .small()
-                                            .h(px(28.))
-                                            .label(tr(locale, "notes.delete"))
-                                            .disabled(self.selected_path.is_none())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.delete_current(window, cx);
-                                            })),
-                                    )
-                                    .when(self.edit_mode, |el| {
-                                        el.child(
-                                            Button::new("notes-save-btn")
-                                                .outline()
-                                                .small()
-                                                .h(px(28.))
-                                                .label(tr(locale, "notes.save"))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.save_current(window, cx);
-                                                    this.edit_mode = false;
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("notes-insert-btn")
-                                            .primary()
-                                            .small()
-                                            .h(px(28.))
-                                            .label(tr(locale, "notes.insertRef"))
-                                            .disabled(self.selected_path.is_none())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.insert_reference(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    // Bottom-right resize grip
+                    .child(footer)
                     .child(
                         div()
                             .id("notes-modal-resize-grip")
-                            .absolute()
-                            .right_0()
-                            .bottom_0()
-                            .w(px(14.))
-                            .h(px(14.))
-                            .cursor_nwse_resize()
+                            .absolute().right_0().bottom_0().w(px(14.)).h(px(14.)).cursor_nwse_resize()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    this.resizing = Some((
-                                        f32::from(ev.position.x),
-                                        f32::from(ev.position.y),
-                                        cur_w,
-                                        cur_h,
-                                    ));
+                                    this.resizing = Some((f32::from(ev.position.x), f32::from(ev.position.y), cur_w, cur_h));
                                     cx.stop_propagation();
                                 }),
                             ),
