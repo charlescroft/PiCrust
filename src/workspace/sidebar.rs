@@ -197,15 +197,14 @@ pub fn render_sidebar(
     let sched_count = state.scheduled_tasks.len();
     let arts_count = state.artifacts.len();
 
-    let mut scroll_body = v_flex()
-        .id("sidebar-tree-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
+    // Top-level Views pinned above the scrollable chat/project list
+    let top_nav = v_flex()
+        .flex_shrink_0()
         .px_2()
-        .py_1()
+        .pb_2()
         .gap_1()
-        // Top-level Views aligned uniformly at px_2p5
+        .border_b_1()
+        .border_color(cx.theme().sidebar_border)
         .child(build_nav_row(
             "nav-tasks",
             Icon::new(IconName::CircleCheck).small(),
@@ -264,6 +263,15 @@ pub fn render_sidebar(
                 });
             },
         ));
+
+    let mut scroll_body = v_flex()
+        .id("sidebar-tree-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px_2()
+        .py_1()
+        .gap_1();
 
     // Pinned section (uniform text_sm, color differentiation)
     if !pinned.is_empty() {
@@ -595,7 +603,10 @@ pub fn render_sidebar(
                 && proj_cwd.as_ref() == Some(&state.active_cwd);
             let proj_group = SharedString::from(format!("proj-row-{p_idx}"));
             let proj_group_hover = proj_group.clone();
-            let proj_tip = label.clone();
+            let proj_tip = proj_cwd
+                .as_ref()
+                .map(|p| SharedString::from(p.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| label.clone());
 
             let mut proj_row = h_flex()
                 .id(("proj-row", p_idx))
@@ -847,6 +858,7 @@ pub fn render_sidebar(
                     })
             }),
         )
+        .child(top_nav)
         .child(scroll_body)
         .child({
             let app_notes = app_state.clone();

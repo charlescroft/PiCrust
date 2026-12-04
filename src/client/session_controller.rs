@@ -2139,6 +2139,16 @@ pub fn extract_model_and_thinking_from_jsonl(
             if let Some(tl) = val.get("thinkingLevel").and_then(Value::as_str) {
                 thinking = ThinkingLevel::parse(tl);
             }
+        } else if etype == "thinking_level_change" {
+            if let Some(tl) = val
+                .get("thinkingLevel")
+                .or_else(|| val.get("level"))
+                .and_then(Value::as_str)
+            {
+                if let Some(parsed) = ThinkingLevel::parse(tl) {
+                    thinking = Some(parsed);
+                }
+            }
         } else if etype == "message" {
             if let Some(msg) = val.get("message") {
                 if msg.get("role").and_then(Value::as_str) == Some("assistant") {

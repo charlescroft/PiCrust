@@ -16,6 +16,24 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
+fn core_display_name(core_mode: &str, core_url: &str) -> &'static str {
+    let lower = core_url.to_ascii_lowercase();
+    let port = core_url
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.split('/').next())
+        .and_then(|s| s.parse::<u16>().ok());
+    if port == Some(3847) || lower.contains("omp") {
+        "OMP"
+    } else if port == Some(30141) || lower.contains("pi-web") || lower.contains("piweb") {
+        "PiWeb"
+    } else if core_mode == "manual" && port != Some(38471) {
+        "PiWeb"
+    } else {
+        "Pi"
+    }
+}
+
 pub fn render_status_bar(
     app_state: &Entity<AppState>,
     _window: &mut Window,
@@ -38,10 +56,16 @@ pub fn render_status_bar(
         SharedString::from(format_compact_cwd_path(&state.active_cwd))
     };
 
+    let core_url = state.client.base_url.clone();
+    let core_name = core_display_name(&state.core_mode, &core_url);
+    let sidecar_error = if !sidecar_ok {
+        crate::client::sidecar::read_last_sidecar_error()
+    } else {
+        None
+    };
+
     let status_color = if sidecar_ok || is_running {
         cx.theme().success
-    } else if state.selected_model.is_some() {
-        cx.theme().accent
     } else {
         cx.theme().danger
     };
@@ -49,13 +73,10 @@ pub fn render_status_bar(
         tr(locale, "status.running")
     } else if sidecar_ok {
         tr(locale, "status.connected")
-    } else if state.selected_model.is_some() {
-        "Native Rust Engine"
     } else {
         tr(locale, "status.disconnected")
     };
 
-    let core_url = state.client.base_url.clone();
     let core_endpoint = format!("/api/agent/{}/events", state.active_session_id.as_deref().unwrap_or("{id}"));
     let app_for_reconnect = app_state.clone();
     let app_for_term = app_state.clone();
@@ -93,13 +114,16 @@ pub fn render_status_bar(
                     let core_url = core_url.clone();
                     let core_endpoint = core_endpoint.clone();
                     let status_tooltip = status_tooltip;
+                    let sidecar_error = sidecar_error.clone();
                     move |w, cx| {
                         Tooltip::element({
                             let core_url = core_url.clone();
                             let core_endpoint = core_endpoint.clone();
+                            let sidecar_error = sidecar_error.clone();
                             move |_, cx| {
                                 v_flex()
                                     .gap_1()
+                                    .max_w(px(380.))
                                     .text_xs()
                                     .child(
                                         div()
@@ -109,7 +133,7 @@ pub fn render_status_bar(
                                     .child(
                                         div()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(SharedString::from(format!("Core: {core_url}"))),
+                                            .child(SharedString::from(format!("Core: {core_name} ({core_url})"))),
                                     )
                                     .child(
                                         div()
@@ -118,6 +142,11 @@ pub fn render_status_bar(
                                                 "API: {core_endpoint}"
                                             ))),
                                     )
+                                    .children(sidecar_error.as_ref().map(|err| {
+                                        div()
+                                            .text_color(cx.theme().danger)
+                                            .child(SharedString::from(err.clone()))
+                                    }))
                             }
                         })
                         .build(w, cx)
@@ -132,26 +161,41 @@ pub fn render_status_bar(
                         .text_xs()
                         .font_medium()
                         .text_color(cx.theme().foreground)
-                        .child("PiCrust"),
-                ),
+                        .child(SharedString::from(core_name)),
+                )
+                .children((!sidecar_ok && !is_running).then(|| {
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(SharedString::from(format!(
+                            "· {}",
+                            tr(locale, "status.disconnectedShort")
+                        )))
+                })),
         )
         .left(Separator::vertical())
-        .left(
-            h_flex()
+        .left({
+            let is_temp = state.is_active_temp_chat();
+            let is_chat = state.active_workspace_kind == WorkspaceKind::Chat
+                || crate::client::local_store::is_chat_workspace_cwd(&state.active_cwd);
+            let full_cwd = if !is_temp && !is_chat {
+                Some(SharedString::from(
+                    state.active_cwd.to_string_lossy().into_owned(),
+                ))
+            } else {
+                None
+            };
+            let mut cwd_row = h_flex()
+                .id("sb-cwd-path")
                 .items_center()
                 .gap_1p5()
                 .max_w(px(360.))
-                .child({
-                    let is_temp = state.is_active_temp_chat();
-                    let is_chat = state.active_workspace_kind == WorkspaceKind::Chat
-                        || crate::client::local_store::is_chat_workspace_cwd(&state.active_cwd);
-                    if is_temp {
-                        Icon::new(crate::icons::ClockIcon).xsmall().into_any_element()
-                    } else if is_chat {
-                        Icon::new(IconName::Bot).xsmall().into_any_element()
-                    } else {
-                        Icon::new(IconName::Folder).xsmall().into_any_element()
-                    }
+                .child(if is_temp {
+                    Icon::new(crate::icons::ClockIcon).xsmall().into_any_element()
+                } else if is_chat {
+                    Icon::new(IconName::Bot).xsmall().into_any_element()
+                } else {
+                    Icon::new(IconName::Folder).xsmall().into_any_element()
                 })
                 .child(
                     div()
@@ -159,8 +203,12 @@ pub fn render_status_bar(
                         .truncate()
                         .text_color(cx.theme().muted_foreground)
                         .child(cwd_display),
-                ),
-        );
+                );
+            if let Some(tip) = full_cwd {
+                cwd_row = cwd_row.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx));
+            }
+            cwd_row
+        });
 
     if let Some(branch_name) = branch {
         let branches = get_local_git_branches(&state.active_cwd);

@@ -38,6 +38,7 @@ fi
 if [ -f "$SCRIPT_DIR/sidecar/api-sidecar.mjs" ]; then
   cp "$SCRIPT_DIR/sidecar/api-sidecar.mjs" "$APPDIR/usr/resources/sidecar/"
   cp "$SCRIPT_DIR/sidecar/router-utils.mjs" "$APPDIR/usr/resources/sidecar/"
+  cp "$SCRIPT_DIR/sidecar/pi-core-paths.mjs" "$APPDIR/usr/resources/sidecar/"
 fi
 
 cat > "$APPDIR/picrust.desktop" <<'EOF'

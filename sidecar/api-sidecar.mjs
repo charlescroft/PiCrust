@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { piCoreNodeDirs } from "./pi-core-paths.mjs";
 import { matchRoute, toWebHeaders } from "./router-utils.mjs";
 
 // Prevent transient stream/socket/undici errors from crashing the persistent sidecar daemon
@@ -25,20 +26,30 @@ const sidecarDir = dirname(fileURLToPath(import.meta.url));
 const piGpuiDir = dirname(sidecarDir);
 const repoRoot = dirname(piGpuiDir);
 
-const candidateNodeDirs = [
+// Candidates in priority order. The packaged app ships no node_modules, so the
+// Pi core has to be found on the machine: a managed install (`pi update`) lives
+// under ~/.pi/agent/install, a global npm install under the usual prefixes.
+// piCoreNodeDirs() covers the managed one; without it the sidecar cannot even
+// import the host core and the app never leaves "Disconnected".
+const allCandidateNodeDirs = [
   process.env.PI_SIDECAR_NODE_PATH,
   join(sidecarDir, "node_modules"),
   join(piGpuiDir, "node_modules"),
   join(repoRoot, "node_modules"),
+  ...piCoreNodeDirs(),
   join(homedir(), ".pi", "agent", "npm", "node_modules"),
+  join(homedir(), ".npm-global", "lib", "node_modules"),
   join(dirname(process.execPath), "..", "lib", "node_modules"),
   join(dirname(process.execPath), "node_modules"),
   process.env.APPDATA ? join(process.env.APPDATA, "npm", "node_modules") : null,
   process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "npm", "node_modules") : null,
   "/opt/homebrew/lib/node_modules",
   "/usr/local/lib/node_modules",
+  "/usr/lib/node_modules",
   "/Applications/Pi Agent.app/Contents/Resources/resources/server/node_modules",
-].filter((p) => p && existsSync(p));
+].filter(Boolean);
+
+const candidateNodeDirs = allCandidateNodeDirs.filter((p) => existsSync(p));
 
 const extraNodePaths = [];
 for (const dir of candidateNodeDirs) {
@@ -112,6 +123,10 @@ export async function resolve(specifier, context, nextResolve) {
 }
 `;
     Module.register(`data:text/javascript,${encodeURIComponent(loaderSource)}`);
+  } else {
+    console.error(
+      `[pi-gpui sidecar] Node.js ${process.version} lacks Module.register/registerHooks (requires Node 20.6+ or 18.19+); external Pi core packages may fail to resolve.`,
+    );
   }
 }
 
@@ -356,5 +371,26 @@ async function start() {
 
 start().catch((err) => {
   console.error("[pi-gpui sidecar] Startup failed:", err);
+  const code = err && typeof err === "object" ? err.code : "";
+  const message = err instanceof Error ? err.message : String(err);
+  if (
+    code === "ERR_MODULE_NOT_FOUND" ||
+    message.includes("@earendil-works/") ||
+    message.includes("Cannot find package") ||
+    message.includes("proper-lockfile") ||
+    message.includes("typebox") ||
+    message.includes("undici") ||
+    message.includes("semver")
+  ) {
+    // The app swallows this stderr in release builds; the hint still reaches the
+    // log file and `node api-sidecar.mjs` runs, which is how this class of
+    // failure (empty candidate list) gets diagnosed.
+    console.error(
+      "[pi-gpui sidecar] Pi core was not found. Install it with " +
+        "`npm i -g @earendil-works/pi-coding-agent`, run `pi update`, or point " +
+        "PI_SIDECAR_NODE_PATH at the node_modules directory that contains @earendil-works.",
+    );
+    console.error(`[pi-gpui sidecar] Searched: ${allCandidateNodeDirs.join(", ")}`);
+  }
   process.exit(1);
 });

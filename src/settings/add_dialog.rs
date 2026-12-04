@@ -33,13 +33,24 @@ const CONTEXT_WINDOW_PRESETS: &[(&str, &str)] = &[
     ("1M", "1000000"),
 ];
 
+const MAX_INPUT_PRESETS: &[(&str, &str)] = &[
+    ("64K", "65536"),
+    ("128K", "128000"),
+    ("200K", "200000"),
+    ("256K", "262144"),
+    ("400K", "400000"),
+    ("512K", "524288"),
+    ("896K", "896000"),
+    ("1M", "1000000"),
+];
+
 const MAX_OUTPUT_PRESETS: &[(&str, &str)] = &[
     ("4K", "4096"),
     ("8K", "8192"),
     ("16K", "16384"),
     ("32K", "32768"),
     ("64K", "65536"),
-    ("128K", "131072"),
+    ("128K", "128000"),
     ("256K", "262144"),
     ("512K", "524288"),
 ];
@@ -211,12 +222,14 @@ pub struct SettingsAddDialogView {
     model_input_text: bool,
     model_input_image: bool,
     model_reasoning: bool,
+    supports_developer_role: bool,
 
     // Shared / per-form inputs
     input_a: Entity<InputState>,
     input_b: Entity<InputState>,
     input_c: Entity<InputState>,
     input_d: Entity<InputState>,
+    input_e: Entity<InputState>,
     textarea_a: Entity<TextareaState>,
     provider_search_input: Entity<InputState>,
 
@@ -291,10 +304,12 @@ impl SettingsAddDialogView {
             model_input_text: true,
             model_input_image: false,
             model_reasoning: false,
+            supports_developer_role: false,
             input_a,
             input_b: cx.new(|cx| InputState::new(window, cx)),
             input_c: cx.new(|cx| InputState::new(window, cx)),
             input_d: cx.new(|cx| InputState::new(window, cx)),
+            input_e: cx.new(|cx| InputState::new(window, cx)),
             textarea_a: cx.new(|cx| TextareaState::new(window, cx).rows(5)),
             provider_search_input,
             skill_results: Vec::new(),
@@ -315,11 +330,33 @@ impl SettingsAddDialogView {
         self.model_input_text = true;
         self.model_input_image = false;
         self.model_reasoning = false;
+        self.supports_developer_role = false;
 
-        self.input_a.update(cx, |s, cx| s.set_value("", window, cx));
-        self.input_b.update(cx, |s, cx| s.set_value("", window, cx));
-        self.input_c.update(cx, |s, cx| s.set_value("", window, cx));
-        self.input_d.update(cx, |s, cx| s.set_value("", window, cx));
+        self.input_a.update(cx, |s, cx| {
+            s.set_masked(false, window, cx);
+            s.set_placeholder("", window, cx);
+            s.set_value("", window, cx);
+        });
+        self.input_b.update(cx, |s, cx| {
+            s.set_masked(false, window, cx);
+            s.set_placeholder("", window, cx);
+            s.set_value("", window, cx);
+        });
+        self.input_c.update(cx, |s, cx| {
+            s.set_masked(false, window, cx);
+            s.set_placeholder("", window, cx);
+            s.set_value("", window, cx);
+        });
+        self.input_d.update(cx, |s, cx| {
+            s.set_masked(false, window, cx);
+            s.set_placeholder("", window, cx);
+            s.set_value("", window, cx);
+        });
+        self.input_e.update(cx, |s, cx| {
+            s.set_masked(false, window, cx);
+            s.set_placeholder("", window, cx);
+            s.set_value("", window, cx);
+        });
         self.textarea_a.update(cx, |s, cx| s.set_value("", window, cx));
         self.provider_search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -327,13 +364,18 @@ impl SettingsAddDialogView {
         match kind {
             SettingsAddKind::ProviderModel => {
                 self.api_type = "openai-completions".to_string();
+                self.supports_developer_role = false;
                 self.api_select.update(cx, |sel, cx| {
                     sel.set_selected_index(Some(IndexPath::default().row(0)), window, cx);
                 });
             }
             SettingsAddKind::AddModelToProvider { .. } => {
+                let locale = self.app_state.read(cx).locale;
                 self.input_c.update(cx, |s, cx| s.set_value("128000", window, cx));
                 self.input_d.update(cx, |s, cx| s.set_value("8192", window, cx));
+                self.input_e.update(cx, |s, cx| {
+                    s.set_placeholder(tr(locale, "settings.maxInputPlaceholder"), window, cx);
+                });
             }
             SettingsAddKind::DiscoveredModelsPicker { discovered, .. } => {
                 self.discovered_models = discovered.clone();
@@ -342,6 +384,7 @@ impl SettingsAddDialogView {
                 self.selected_model_ids = std::collections::HashSet::new();
             }
             SettingsAddKind::EditProvider { provider_id } => {
+                let local_cfg = crate::client::local_store::read_models_config_local();
                 let prefill = {
                     let state = self.app_state.read(cx);
                     state
@@ -355,27 +398,74 @@ impl SettingsAddDialogView {
                                 .and_then(|p| p.get(provider_id))
                                 .and_then(|p| p.get("apiKey"))
                                 .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    local_cfg
+                                        .get("providers")
+                                        .and_then(|p| p.get(provider_id))
+                                        .and_then(|p| p.get("apiKey"))
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                })
+                                .unwrap_or_default();
+                            let has_stored_auth = raw_key.is_empty()
+                                && (prov.has_api_key
+                                    || crate::client::resolve_provider_key(&json!({}), provider_id)
+                                        .is_some()
+                                    || state
+                                        .auth_providers
+                                        .iter()
+                                        .any(|(id, _, c)| id == provider_id && *c));
+                            let name = prov
+                                .display_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    crate::provider_catalog::find(provider_id)
+                                        .map(|p| p.name.to_string())
+                                })
+                                .unwrap_or_else(|| provider_id.clone());
+                            let supports_dev = prov.supports_developer_role.unwrap_or_else(|| {
+                                default_supports_developer_role(
+                                    provider_id,
+                                    prov.base_url.as_deref().unwrap_or(""),
+                                )
+                            });
                             (
-                                prov.display_name.clone().unwrap_or_default(),
+                                name,
                                 prov.base_url.clone().unwrap_or_default(),
                                 prov.api
                                     .clone()
                                     .unwrap_or_else(|| "openai-completions".into()),
                                 raw_key,
+                                has_stored_auth,
+                                supports_dev,
                             )
                         })
                 };
-                if let Some((name, base, api, raw_key)) = prefill {
+                if let Some((name, base, api, raw_key, has_stored_auth, supports_dev)) = prefill {
                     self.api_type = api.clone();
+                    self.supports_developer_role = supports_dev;
                     let row_ix = API_ENDPOINT_OPTIONS
                         .iter()
                         .position(|o| o.id == api)
                         .unwrap_or(0);
                     self.input_a.update(cx, |s, cx| s.set_value(name, window, cx));
                     self.input_b.update(cx, |s, cx| s.set_value(base, window, cx));
-                    self.input_c.update(cx, |s, cx| s.set_value(raw_key, window, cx));
+                    self.input_c.update(cx, |s, cx| {
+                        s.set_masked(true, window, cx);
+                        if !raw_key.is_empty() {
+                            s.set_value(raw_key, window, cx);
+                        } else if has_stored_auth {
+                            s.set_placeholder("••••••••", window, cx);
+                        }
+                    });
                     self.api_select.update(cx, |sel, cx| {
                         sel.set_selected_index(Some(IndexPath::default().row(row_ix)), window, cx);
                     });
@@ -385,6 +475,7 @@ impl SettingsAddDialogView {
                 provider_id,
                 model_id,
             } => {
+                let locale = self.app_state.read(cx).locale;
                 let prefill = {
                     let state = self.app_state.read(cx);
                     state
@@ -416,6 +507,14 @@ impl SettingsAddDialogView {
                             cx,
                         )
                     });
+                    self.input_e.update(cx, |s, cx| {
+                        s.set_placeholder(tr(locale, "settings.maxInputPlaceholder"), window, cx);
+                        s.set_value(
+                            m.max_input_tokens.map(|v| v.to_string()).unwrap_or_default(),
+                            window,
+                            cx,
+                        );
+                    });
                 }
             }
             SettingsAddKind::McpServer => {
@@ -445,6 +544,7 @@ impl SettingsAddDialogView {
         let b = self.input_b.read(cx).value().trim().to_string();
         let c = self.input_c.read(cx).value().trim().to_string();
         let d = self.input_d.read(cx).value().trim().to_string();
+        let e = self.input_e.read(cx).value().trim().to_string();
         let ta = self.textarea_a.read(cx).value().to_string();
 
         if let SettingsAddKind::EditProvider { provider_id } = kind {
@@ -452,8 +552,9 @@ impl SettingsAddDialogView {
             let base = b.clone();
             let key = c.clone();
             let api = self.api_type.clone();
+            let supports_dev = (api == "openai-completions").then_some(self.supports_developer_role);
             self.app_state.update(cx, |s, cx| {
-                s.update_configured_provider(provider_id, name, base, api, key, cx);
+                s.update_configured_provider(provider_id, name, base, api, key, supports_dev, cx);
                 s.settings_add_kind = None;
                 cx.notify();
             });
@@ -473,6 +574,7 @@ impl SettingsAddDialogView {
                 return;
             }
             let cw = c.parse::<u64>().ok().filter(|v| *v > 0);
+            let mi = e.parse::<u64>().ok().filter(|v| *v > 0);
             let mt = d.parse::<u64>().ok().filter(|v| *v > 0);
             let mut input_types = Vec::new();
             if self.model_input_text {
@@ -488,6 +590,7 @@ impl SettingsAddDialogView {
                 id: a.clone(),
                 name: if b.is_empty() { None } else { Some(b) },
                 context_window: cw,
+                max_input_tokens: mi,
                 max_tokens: mt,
                 input: input_types,
                 reasoning: self.model_reasoning,
@@ -530,6 +633,7 @@ impl SettingsAddDialogView {
                 return;
             }
             let cw = c.parse::<u64>().ok().filter(|v| *v > 0);
+            let mi = e.parse::<u64>().ok().filter(|v| *v > 0);
             let mt = d.parse::<u64>().ok().filter(|v| *v > 0);
             let mut input_types = Vec::new();
             if self.model_input_text {
@@ -545,6 +649,7 @@ impl SettingsAddDialogView {
                 id: a.clone(),
                 name: if b.is_empty() { None } else { Some(b) },
                 context_window: cw,
+                max_input_tokens: mi,
                 max_tokens: mt,
                 input: input_types,
                 reasoning: self.model_reasoning,
@@ -578,6 +683,7 @@ impl SettingsAddDialogView {
         let cwd = state.active_cwd.to_string_lossy().into_owned();
         let scope = self.scope.clone();
         let api_type = self.api_type.clone();
+        let supports_developer_role = self.supports_developer_role;
         let app_state = self.app_state.clone();
 
         self.busy = true;
@@ -619,6 +725,22 @@ impl SettingsAddDialogView {
                         prov_entry["api"] = json!(api_type);
                         if !c.is_empty() {
                             prov_entry["apiKey"] = json!(c);
+                        }
+                        if api_type == "openai-completions" {
+                            if let Some(obj) = prov_entry.as_object_mut() {
+                                let compat_entry = obj
+                                    .entry("compat".to_string())
+                                    .or_insert_with(|| json!({}));
+                                if !compat_entry.is_object() {
+                                    *compat_entry = json!({});
+                                }
+                                if let Some(compat_obj) = compat_entry.as_object_mut() {
+                                    compat_obj.insert(
+                                        "supportsDeveloperRole".to_string(),
+                                        json!(supports_developer_role),
+                                    );
+                                }
+                            }
                         }
                         if prov_entry.get("models").and_then(Value::as_array).is_none() {
                             prov_entry["models"] = json!([]);
@@ -1289,6 +1411,45 @@ impl SettingsAddDialogView {
                         Input::new(&self.input_c).small(),
                         cx,
                     ))
+                    .children((self.api_type == "openai-completions").then(|| {
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .py_1()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(tr(locale, "settings.supportsDeveloperRole")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .line_height(px(16.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(tr(
+                                                locale,
+                                                "settings.supportsDeveloperRoleDesc",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("add-provider-developer-role-switch")
+                                    .checked(self.supports_developer_role)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.supports_developer_role = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                    }))
                     .child(
                         div()
                             .text_xs()
@@ -1299,9 +1460,10 @@ impl SettingsAddDialogView {
             }
             SettingsAddKind::AddModelToProvider { .. } => {
                 // Row 1: Model ID + Display Name (paired on one row)
-                // Row 2: Context Window + Max Output Tokens (paired on one row)
-                // Row 3: Input Types (Text / Image toggles)
-                // Row 4: Reasoning On/Off switch
+                // Row 2: Context Window + Max Input (paired on one row)
+                // Row 3: Max Output Tokens
+                // Row 4: Input Types (Text / Image toggles)
+                // Row 5: Reasoning On/Off switch
                 body = body
                     .child(
                         h_flex()
@@ -1330,13 +1492,20 @@ impl SettingsAddDialogView {
                                 cx,
                             )))
                             .child(div().flex_1().min_w_0().child(render_token_preset_field(
-                                "add-model-mt-preset",
-                                tr(locale, "settings.maxOutputTokens"),
-                                &self.input_d,
-                                MAX_OUTPUT_PRESETS,
+                                "add-model-mi-preset",
+                                tr(locale, "settings.maxInputTokens"),
+                                &self.input_e,
+                                MAX_INPUT_PRESETS,
                                 cx,
                             ))),
                     )
+                    .child(render_token_preset_field(
+                        "add-model-mt-preset",
+                        tr(locale, "settings.maxOutputTokens"),
+                        &self.input_d,
+                        MAX_OUTPUT_PRESETS,
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .w_full()
@@ -1413,9 +1582,48 @@ impl SettingsAddDialogView {
                     ))
                     .child(field_box(
                         tr(locale, "settings.apiKeyOptional"),
-                        Input::new(&self.input_c).small(),
+                        Input::new(&self.input_c).small().mask_toggle(),
                         cx,
-                    ));
+                    ))
+                    .children((self.api_type == "openai-completions").then(|| {
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .py_1()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(tr(locale, "settings.supportsDeveloperRole")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .line_height(px(16.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(tr(
+                                                locale,
+                                                "settings.supportsDeveloperRoleDesc",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("edit-provider-developer-role-switch")
+                                    .checked(self.supports_developer_role)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.supports_developer_role = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                    }));
             }
             SettingsAddKind::EditModel { .. } => {
                 body = body
@@ -1439,20 +1647,27 @@ impl SettingsAddDialogView {
                             .w_full()
                             .gap_2p5()
                             .child(div().flex_1().min_w_0().child(render_token_preset_field(
-                                "add-model-cw-preset",
+                                "edit-model-cw-preset",
                                 tr(locale, "settings.contextWindow"),
                                 &self.input_c,
                                 CONTEXT_WINDOW_PRESETS,
                                 cx,
                             )))
                             .child(div().flex_1().min_w_0().child(render_token_preset_field(
-                                "add-model-mt-preset",
-                                tr(locale, "settings.maxOutputTokens"),
-                                &self.input_d,
-                                MAX_OUTPUT_PRESETS,
+                                "edit-model-mi-preset",
+                                tr(locale, "settings.maxInputTokens"),
+                                &self.input_e,
+                                MAX_INPUT_PRESETS,
                                 cx,
                             ))),
                     )
+                    .child(render_token_preset_field(
+                        "edit-model-mt-preset",
+                        tr(locale, "settings.maxOutputTokens"),
+                        &self.input_d,
+                        MAX_OUTPUT_PRESETS,
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .w_full()
@@ -2028,9 +2243,46 @@ pub(crate) fn normalize_skill_source(raw: &str) -> String {
     s.trim().to_string()
 }
 
+fn default_supports_developer_role(provider_id: &str, base_url: &str) -> bool {
+    let p = provider_id.trim().to_lowercase();
+    let u = base_url.trim().to_lowercase();
+    let is_non_standard = p == "zai"
+        || p == "zai-coding-cn"
+        || u.contains("api.z.ai")
+        || u.contains("open.bigmodel.cn")
+        || p == "together"
+        || u.contains("api.together.ai")
+        || u.contains("api.together.xyz")
+        || p == "moonshotai"
+        || p == "moonshotai-cn"
+        || u.contains("api.moonshot.")
+        || p == "openrouter"
+        || u.contains("openrouter.ai")
+        || p == "cloudflare-workers-ai"
+        || u.contains("api.cloudflare.com")
+        || p == "cloudflare-ai-gateway"
+        || u.contains("gateway.ai.cloudflare.com")
+        || p == "nvidia"
+        || u.contains("integrate.api.nvidia.com")
+        || p == "ant-ling"
+        || u.contains("api.ant-ling.com")
+        || p == "cerebras"
+        || u.contains("cerebras.ai")
+        || p == "deepseek"
+        || u.contains("deepseek.com")
+        || p == "xai"
+        || u.contains("api.x.ai")
+        || u.contains("chutes.ai")
+        || p == "opencode"
+        || u.contains("opencode.ai");
+    !is_non_standard
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{normalize_plugin_source, normalize_skill_source};
+    use super::{
+        default_supports_developer_role, normalize_plugin_source, normalize_skill_source,
+    };
 
     #[test]
     fn normalizes_pi_install_prefixes_and_flags() {
@@ -2062,5 +2314,13 @@ mod tests {
             normalize_skill_source("$ npx skills add -y owner/repo@skill"),
             "owner/repo@skill"
         );
+    }
+
+    #[test]
+    fn detects_default_developer_role_support() {
+        assert!(default_supports_developer_role("openai", "https://api.openai.com/v1"));
+        assert!(default_supports_developer_role("SiliconPlus", "https://api.tokenplus.cn/v1"));
+        assert!(!default_supports_developer_role("deepseek", "https://api.deepseek.com"));
+        assert!(!default_supports_developer_role("openrouter", "https://openrouter.ai/api/v1"));
     }
 }

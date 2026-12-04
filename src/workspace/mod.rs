@@ -88,6 +88,19 @@ impl WorkspaceView {
             resizing_right: false,
         }
     }
+
+    fn set_resizing_right(&mut self, resizing: bool, cx: &mut Context<Self>) {
+        if self.resizing_right != resizing {
+            self.resizing_right = resizing;
+            self.app_state.update(cx, |s, cx| {
+                if s.right_panel_resizing != resizing {
+                    s.right_panel_resizing = resizing;
+                    cx.notify();
+                }
+            });
+            cx.notify();
+        }
+    }
 }
 
 impl Render for WorkspaceView {
@@ -149,8 +162,8 @@ impl Render for WorkspaceView {
             window,
             cx,
         );
-        if !right_open && self.resizing_right {
-            self.resizing_right = false;
+        if (!right_open || !window.is_window_active()) && self.resizing_right {
+            self.set_resizing_right(false, cx);
         }
         let right_anim_w = if self.resizing_right && right_open {
             right_target_w
@@ -219,7 +232,7 @@ impl Render for WorkspaceView {
                     .h_full()
                     .flex_shrink_0()
                     .when_resize_handle(show_handle, cx.listener(|this, _, _, cx| {
-                        this.resizing_right = true;
+                        this.set_resizing_right(true, cx);
                         cx.stop_propagation();
                     }))
                     .child(
@@ -241,6 +254,7 @@ impl Render for WorkspaceView {
         };
 
         let win_w = window.viewport_size().width;
+        let max_right_w = (win_w - px(left_anim_w) - px(280.)).clamp(px(280.), px(760.));
 
         div()
             .id("pi-workspace-root")
@@ -250,36 +264,36 @@ impl Render for WorkspaceView {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .font_family(cx.theme().font_family.clone())
+            .capture_any_mouse_up(cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                if this.resizing_right {
+                    this.set_resizing_right(false, cx);
+                }
+            }))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 if this.resizing_right {
                     if ev.pressed_button != Some(MouseButton::Left) {
-                        this.resizing_right = false;
-                        cx.notify();
+                        this.set_resizing_right(false, cx);
                         return;
                     }
-                    let next_w = (win_w - ev.position.x).clamp(px(280.), px(760.));
+                    let next_w = (win_w - ev.position.x).clamp(px(280.), max_right_w);
                     this.app_state.update(cx, |s, cx| {
-                        s.right_panel_width = next_w;
-                        cx.notify();
+                        if s.right_panel_width != next_w {
+                            s.right_panel_width = next_w;
+                            cx.notify();
+                        }
                     });
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.resizing_right {
-                        this.resizing_right = false;
-                        cx.notify();
-                    }
+                    this.set_resizing_right(false, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.resizing_right {
-                        this.resizing_right = false;
-                        cx.notify();
-                    }
+                    this.set_resizing_right(false, cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &NewSession, _, cx| {
@@ -433,6 +447,51 @@ impl Render for WorkspaceView {
                             .text_xs()
                             .text_color(cx.theme().foreground)
                             .child(msg),
+                    )
+            }))
+            .children((self.resizing_right && right_open).then(|| {
+                div()
+                    .id("right-panel-resize-overlay")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor_col_resize()
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                        if !this.resizing_right {
+                            return;
+                        }
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.set_resizing_right(false, cx);
+                            return;
+                        }
+                        let next_w = (win_w - ev.position.x).clamp(px(280.), max_right_w);
+                        this.app_state.update(cx, |s, cx| {
+                            if s.right_panel_width != next_w {
+                                s.right_panel_width = next_w;
+                                cx.notify();
+                            }
+                        });
+                        cx.stop_propagation();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.set_resizing_right(false, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.set_resizing_right(false, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_resizing_right(false, cx);
+                            cx.stop_propagation();
+                        }),
                     )
             }))
     }

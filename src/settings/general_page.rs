@@ -802,6 +802,15 @@ pub fn general_setting_page(app_state: Entity<AppState>, locale: AppLocale, _cx:
                                 .text_color(cx.theme().muted_foreground)
                                 .child(SharedString::from(url)),
                         )
+                        .children((!connected).then(|| {
+                            crate::client::sidecar::read_last_sidecar_error()
+                        }).flatten().map(|err| {
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(SharedString::from(err))
+                        }))
                 }),
             )
             .layout(Axis::Vertical),

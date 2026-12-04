@@ -31,6 +31,7 @@ if (Test-Path "$ScriptDir\dist-sidecar\server.mjs") {
 if (Test-Path "$ScriptDir\sidecar\api-sidecar.mjs") {
     Copy-Item "$ScriptDir\sidecar\api-sidecar.mjs" "$OutputDir\resources\sidecar\"
     Copy-Item "$ScriptDir\sidecar\router-utils.mjs" "$OutputDir\resources\sidecar\"
+    Copy-Item "$ScriptDir\sidecar\pi-core-paths.mjs" "$OutputDir\resources\sidecar\"
 }
 
 Write-Host "[picrust] 3. Creating $ZipName..." -ForegroundColor Green

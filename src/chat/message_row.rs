@@ -100,16 +100,14 @@ pub fn render_message_row(
         let tv = row_cache.text_state.clone();
         let app_for_obs = app_state.clone();
         cx.observe(&tv, move |panel, _, cx| {
-            let (idx_opt, total_msgs) = {
-                let msgs = &app_for_obs.read(cx).messages;
-                (msgs.iter().position(|m| m.id == msg_id), msgs.len())
-            };
+            let idx_opt = app_for_obs
+                .read(cx)
+                .messages
+                .iter()
+                .position(|m| m.id == msg_id);
             if let Some(idx) = idx_opt {
                 panel.scroller.update(cx, |s, cx| {
                     let _ = s.remeasure_items(idx..idx + 1, cx);
-                    if idx + 1 == total_msgs && !s.is_scrolled_up() {
-                        s.scroll_to_end(cx);
-                    }
                 });
             }
             cx.notify();
@@ -897,7 +895,20 @@ fn render_assistant_row(
                 format!("{compaction_count} compactions")
             });
         }
-        let process_label = summary_parts.join(" · ");
+        let waiting_for_first_event = is_turn_live
+            && msg.process_steps.is_empty()
+            && msg.thinking.is_empty()
+            && msg.tool_calls.is_empty()
+            && msg.content.is_empty();
+        let process_label = if waiting_for_first_event {
+            if msg.timestamp.as_ref() == "sending" || app_state.read(cx).controller.send_in_flight {
+                tr(locale, "chat.sendingStatus").to_string()
+            } else {
+                tr(locale, "chat.connectingStatus").to_string()
+            }
+        } else {
+            summary_parts.join(" · ")
+        };
 
         let process_trigger = h_flex()
             .id(("process-group-trigger", msg_id))

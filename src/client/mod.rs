@@ -897,6 +897,20 @@ pub fn parse_models_list(payload: &Value) -> Vec<Value> {
                 obj.insert("contextWindow".to_string(), json!(cw));
             }
 
+            let max_in = [
+                "max_input_tokens",
+                "maxInputTokens",
+                "maxInput",
+                "inputTokenLimit",
+                "max_prompt_tokens",
+            ]
+            .iter()
+            .find_map(|k| o.get(*k))
+            .and_then(Value::as_u64);
+            if let Some(mi) = max_in {
+                obj.insert("maxInput".to_string(), json!(mi));
+            }
+
             let max_out = ["max_output_tokens", "max_completion_tokens", "maxTokens", "outputTokenLimit"]
                 .iter()
                 .find_map(|k| o.get(*k))

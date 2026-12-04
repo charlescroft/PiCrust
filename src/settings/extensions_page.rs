@@ -1163,20 +1163,41 @@ pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, 
                                                     });
                                                 if is_details_open { btn.primary() } else { btn.outline() }
                                             })
-                                            .child(
-                                                Switch::new(("settings-agy-sw", idx))
-                                                    .checked(!is_disabled)
-                                                    .disabled(is_acc_deleting)
-                                                    .on_click(move |checked, _, cx| {
-                                                        let id = acc_id_toggle.clone();
-                                                        let cmd = if *checked {
-                                                            format!("/agy enable {id}")
-                                                        } else {
-                                                            format!("/agy disable {id}")
-                                                        };
-                                                        app_toggle.update(cx, |s, cx| s.send_agy_command(cmd, cx));
-                                                    }),
-                                            )
+                                            .child({
+                                                let is_toggling = app_toggle
+                                                    .read(cx)
+                                                    .settings_deleting_keys
+                                                    .contains(&format!("agy:toggle:{acc_id_toggle}"));
+                                                let is_busy_sw = is_acc_deleting || is_toggling || agy_loading;
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when(is_toggling, |el| {
+                                                        el.child(
+                                                            Spinner::new()
+                                                                .xsmall()
+                                                                .icon(Icon::new(crate::icons::LoaderCircleIcon)),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Switch::new(("settings-agy-sw", idx))
+                                                            .checked(!is_disabled)
+                                                            .disabled(is_busy_sw)
+                                                            .on_click(move |checked, _, cx| {
+                                                                let id = acc_id_toggle.clone();
+                                                                let tog_key = format!("agy:toggle:{id}");
+                                                                let cmd = if *checked {
+                                                                    format!("/agy enable {id}")
+                                                                } else {
+                                                                    format!("/agy disable {id}")
+                                                                };
+                                                                app_toggle.update(cx, |s, cx| {
+                                                                    s.settings_deleting_keys.insert(tog_key);
+                                                                    s.send_agy_command(cmd, cx);
+                                                                });
+                                                            }),
+                                                    )
+                                            })
                                             .when(!is_system_home, |el| {
                                                 el.child(
                                                     Button::new(("settings-agy-remove", idx))
@@ -2400,10 +2421,16 @@ pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, 
         .title("AGY Plugins")
         .item({
             let app_inst = app_state.clone();
+            let app_ref = app_state.clone();
             SettingItem::new(
-                "Install AGY Plugin",
+                tr(locale, "settings.pluginManagement"),
                 SettingField::render(move |_, window, cx| {
                     let is_busy = app_inst.read(cx).agy_link_loading;
+                    let show_input = window.use_keyed_state(
+                        SharedString::from("agy-plugin-show-install-row"),
+                        cx,
+                        |_, _| false,
+                    );
                     let input_state = window.use_keyed_state(
                         SharedString::from("agy-plugin-install-input"),
                         cx,
@@ -2414,39 +2441,84 @@ pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, 
                             })
                         },
                     );
+                    let is_open = *show_input.read(cx);
                     let inp_entity = input_state.read(cx).clone();
                     let inp_for_btn = inp_entity.clone();
                     let app_for_btn = app_inst.clone();
+                    let app_for_ref = app_ref.clone();
+                    let show_for_toggle = show_input.clone();
+                    let show_for_submit = show_input.clone();
+
                     h_flex()
+                        .w_full()
+                        .justify_end()
                         .items_center()
                         .gap_2()
-                        .child(Input::new(&inp_entity).small().w(px(220.)))
+                        .when(is_open, |el| {
+                            el.child(Input::new(&inp_entity).small().w(px(220.)))
+                                .child(
+                                    Button::new("agy-plugin-install-submit")
+                                        .primary()
+                                        .small()
+                                        .h(px(28.))
+                                        .label("Install")
+                                        .loading(is_busy)
+                                        .disabled(is_busy)
+                                        .on_click(move |_, window, cx| {
+                                            let val = inp_for_btn.read(cx).value().trim().to_string();
+                                            if val.is_empty() {
+                                                return;
+                                            }
+                                            app_for_btn.update(cx, |s, cx| {
+                                                if s.agy_link_loading {
+                                                    return;
+                                                }
+                                                s.send_agy_command(format!("/agy plugin install {val}"), cx);
+                                            });
+                                            inp_for_btn.update(cx, |st, cx| st.set_value("", window, cx));
+                                            show_for_submit.update(cx, |v, _| *v = false);
+                                        }),
+                                )
+                        })
+                        .when(!is_open, |el| {
+                            el.child(
+                                Button::new("agy-plugin-add-btn")
+                                    .primary()
+                                    .small()
+                                    .h(px(28.))
+                                    .w(SETTINGS_BTN_W)
+                                    .icon(IconName::Plus)
+                                    .label(tr(locale, "settings.add"))
+                                    .disabled(is_busy)
+                                    .on_click(move |_, _, cx| {
+                                        show_for_toggle.update(cx, |v, cx| {
+                                            *v = true;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        })
                         .child(
-                            Button::new("agy-plugin-install-btn")
-                                .primary()
+                            Button::new("agy-plugin-refresh-btn")
+                                .outline()
                                 .small()
-                                .h(px(26.))
-                                .icon(IconName::Plus)
-                                .label("Install")
-                                .loading(is_busy)
+                                .h(px(28.))
+                                .w(SETTINGS_BTN_W)
                                 .disabled(is_busy)
-                                .on_click(move |_, window, cx| {
-                                    let val = inp_for_btn.read(cx).value().trim().to_string();
-                                    if val.is_empty() {
-                                        return;
-                                    }
-                                    app_for_btn.update(cx, |s, cx| {
-                                        if s.agy_link_loading {
-                                            return;
+                                .loading(is_busy)
+                                .loading_icon(Icon::new(crate::icons::LoaderCircleIcon))
+                                .icon(IconName::RefreshCw)
+                                .label(tr(locale, "common.refresh"))
+                                .on_click(move |_, _, cx| {
+                                    app_for_ref.update(cx, |s, cx| {
+                                        if !s.agy_link_loading {
+                                            s.send_agy_command("/agy refresh".to_string(), cx);
                                         }
-                                        s.send_agy_command(format!("/agy plugin install {val}"), cx);
                                     });
-                                    inp_for_btn.update(cx, |st, cx| st.set_value("", window, cx));
                                 }),
                         )
                 }),
             )
-            .description("Install an AGY plugin from a Git repository URL or local directory containing plugin.json.")
         });
 
     let all_agy_plugins = agy_state
@@ -2455,18 +2527,10 @@ pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, 
         .unwrap_or_default();
 
     if all_agy_plugins.is_empty() {
-        agy_plugins_group = agy_plugins_group.item(
-            SettingItem::new(
-                "No AGY plugins reported",
-                SettingField::render(|_, _, cx| {
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Waiting for pi-agy-link…")
-                }),
-            )
-            .description("Connect to pi-agy-link to manage bundled, GitHub, and locally installed AGY plugins."),
-        );
+        agy_plugins_group = agy_plugins_group.item(SettingItem::new(
+            tr(locale, "settings.emptySidecar"),
+            SettingField::render(|_, _, _| Tag::secondary().small().child(SharedString::from("0"))),
+        ));
     } else {
         for (idx, plugin) in all_agy_plugins.into_iter().enumerate() {
             let pname = plugin.name.clone();
@@ -2483,74 +2547,97 @@ pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, 
             };
             let is_external = plugin.source.as_deref() == Some("external");
             let is_installed = plugin.installed || plugin.enabled;
-            let desc = if plugin.description.trim().is_empty() {
-                format!("[{source_tag}] {}", plugin.name)
-            } else {
-                format!("[{source_tag}] {}", plugin.description)
-            };
+            let desc = plugin.description.clone();
             let app_btn = app_state.clone();
-            agy_plugins_group = agy_plugins_group.item(
-                SettingItem::new(
-                    SharedString::from(display),
-                    SettingField::render(move |_, _, cx| {
-                        let is_busy = app_btn.read(cx).agy_link_loading;
-                        let app_click = app_btn.clone();
-                        let target_name = pname.clone();
-                        let status_badge = if is_installed {
-                            Tag::success()
-                                .xsmall()
-                                .child(if plugin.enabled { "Installed" } else { "Disabled" })
-                                .into_any_element()
-                        } else {
-                            Tag::secondary().xsmall().child("Not Installed").into_any_element()
-                        };
-                        let action_btn = if is_installed {
-                            Button::new(("agy-plugin-uninstall", idx))
-                                .danger()
-                                .outline()
-                                .small()
-                                .h(px(26.))
-                                .label("Uninstall")
-                                .disabled(is_busy)
-                                .on_click(move |_, _, cx| {
-                                    let n = target_name.clone();
-                                    app_click.update(cx, |s, cx| {
-                                        if s.agy_link_loading {
-                                            return;
-                                        }
-                                        s.send_agy_command(format!("/agy plugin disable {n}"), cx);
-                                    });
-                                })
-                                .into_any_element()
-                        } else if !is_external {
-                            Button::new(("agy-plugin-install", idx))
-                                .primary()
-                                .small()
-                                .h(px(26.))
-                                .label("Install")
-                                .disabled(is_busy)
-                                .on_click(move |_, _, cx| {
-                                    let n = target_name.clone();
-                                    app_click.update(cx, |s, cx| {
-                                        if s.agy_link_loading {
-                                            return;
-                                        }
-                                        s.send_agy_command(format!("/agy plugin enable {n}"), cx);
-                                    });
-                                })
-                                .into_any_element()
-                        } else {
-                            div().into_any_element()
-                        };
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(status_badge)
-                            .child(action_btn)
-                    }),
-                )
-                .description(SharedString::from(desc)),
-            );
+            agy_plugins_group = agy_plugins_group.item(SettingItem::render(move |_, _, cx| {
+                let is_busy = app_btn.read(cx).agy_link_loading;
+                let app_click = app_btn.clone();
+                let target_name = pname.clone();
+                let display = display.clone();
+                let desc = desc.clone();
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .py_1()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(SharedString::from(display)),
+                                    )
+                                    .child(Tag::secondary().xsmall().child(source_tag))
+                                    .child(if is_installed {
+                                        Tag::success()
+                                            .xsmall()
+                                            .child(if plugin.enabled { "Installed" } else { "Disabled" })
+                                    } else {
+                                        Tag::secondary().xsmall().child("Not Installed")
+                                    }),
+                            )
+                            .when(!desc.trim().is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(SharedString::from(desc)),
+                                )
+                            }),
+                    )
+                    .child(if is_installed {
+                        Button::new(("agy-plugin-uninstall", idx))
+                            .ghost()
+                            .small()
+                            .h(px(28.))
+                            .icon(Icon::new(crate::icons::TrashIcon))
+                            .text_color(cx.theme().danger)
+                            .tooltip("Uninstall")
+                            .disabled(is_busy)
+                            .on_click(move |_, _, cx| {
+                                let n = target_name.clone();
+                                app_click.update(cx, |s, cx| {
+                                    if s.agy_link_loading {
+                                        return;
+                                    }
+                                    s.send_agy_command(format!("/agy plugin disable {n}"), cx);
+                                });
+                            })
+                            .into_any_element()
+                    } else if !is_external {
+                        Button::new(("agy-plugin-install", idx))
+                            .primary()
+                            .small()
+                            .h(px(28.))
+                            .icon(IconName::Plus)
+                            .label("Install")
+                            .loading(is_busy)
+                            .disabled(is_busy)
+                            .on_click(move |_, _, cx| {
+                                let n = target_name.clone();
+                                app_click.update(cx, |s, cx| {
+                                    if s.agy_link_loading {
+                                        return;
+                                    }
+                                    s.send_agy_command(format!("/agy plugin enable {n}"), cx);
+                                });
+                            })
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
+            }));
         }
     }
     let agy_cli_group = SettingGroup::new()

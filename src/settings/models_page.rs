@@ -28,6 +28,7 @@ struct MergedProvider {
     base_url: Option<String>,
     has_config: bool,
     has_api_key: bool,
+    supports_developer_role: Option<bool>,
     enabled_count: usize,
     from_catalog: bool,
     models: Vec<MergedModel>,
@@ -38,6 +39,7 @@ struct MergedModel {
     id: String,
     name: Option<String>,
     context_window: Option<u64>,
+    max_input_tokens: Option<u64>,
     max_tokens: Option<u64>,
     input: Vec<String>,
     reasoning: bool,
@@ -58,6 +60,7 @@ fn merged_providers(state: &AppState) -> Vec<MergedProvider> {
             base_url: prov.base_url.clone(),
             has_config: true,
             has_api_key: prov.has_api_key,
+            supports_developer_role: prov.supports_developer_role,
             enabled_count: 0,
             from_catalog: false,
             models: prov
@@ -67,6 +70,7 @@ fn merged_providers(state: &AppState) -> Vec<MergedProvider> {
                     id: m.id.clone(),
                     name: m.name.clone(),
                     context_window: m.context_window,
+                    max_input_tokens: m.max_input_tokens,
                     max_tokens: m.max_tokens,
                     input: m.input.clone(),
                     reasoning: m.reasoning,
@@ -91,6 +95,7 @@ fn merged_providers(state: &AppState) -> Vec<MergedProvider> {
                     base_url: None,
                     has_config: false,
                     has_api_key: false,
+                    supports_developer_role: None,
                     enabled_count: 0,
                     from_catalog: true,
                     models: Vec::new(),
@@ -120,6 +125,7 @@ fn merged_providers(state: &AppState) -> Vec<MergedProvider> {
                     id: m.id.clone(),
                     name: Some(m.name.clone()),
                     context_window: m.context_window,
+                    max_input_tokens: None,
                     max_tokens: None,
                     input: Vec::new(),
                     reasoning: false,
@@ -247,7 +253,10 @@ pub fn models_setting_page(app_state: Entity<AppState>, locale: AppLocale, cx: &
                     let mut col = v_flex().w_full().gap_2();
                     for (pidx, prov) in providers_for_list.iter().enumerate() {
                         let pid = prov.id.clone();
-                        let title = prov.display_name.clone().filter(|n| !n.is_empty());
+                        let title = prov
+                            .display_name
+                            .clone()
+                            .filter(|n| !n.is_empty() && n != &pid);
                         let is_open = expanded.contains(&pid);
                         let is_discovering = discovering_pid.as_deref() == Some(pid.as_str());
                         let discovery_error = discover_error
@@ -335,6 +344,15 @@ pub fn models_setting_page(app_state: Entity<AppState>, locale: AppLocale, cx: &
                                     .children(prov.has_api_key.then(|| {
                                         Tag::secondary().small().child("API Key")
                                     }))
+                                    .children(
+                                        (prov.api.as_deref() == Some("openai-completions")
+                                            && prov.supports_developer_role == Some(false))
+                                        .then(|| {
+                                            Tag::secondary()
+                                                .small()
+                                                .child(tr(locale, "settings.systemRoleTag"))
+                                        }),
+                                    )
                                     .children((!meta_summary.is_empty()).then(|| {
                                         div()
                                             .flex_1()
@@ -496,6 +514,9 @@ pub fn models_setting_page(app_state: Entity<AppState>, locale: AppLocale, cx: &
                                     let mut meta_parts = vec![m.id.clone()];
                                     if let Some(cw) = m.context_window {
                                         meta_parts.push(format!("{} ctx", format_tokens_km(cw)));
+                                    }
+                                    if let Some(mi) = m.max_input_tokens {
+                                        meta_parts.push(format!("{} in", format_tokens_km(mi)));
                                     }
                                     if let Some(mt) = m.max_tokens {
                                         meta_parts.push(format!("{} max", format_tokens_km(mt)));

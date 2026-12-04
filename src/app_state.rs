@@ -84,6 +84,7 @@ pub struct AppState {
     pub _sidecar: Option<SidecarProcess>,
     pub worker_manager: crate::engine::worker_manager::ScaleToZeroWorkerManager,
     pub sidecar_connected: bool,
+    pub sidecar_reconnect_epoch: u64,
     pub controller: SessionController,
 
     pub active_page: WorkspacePage,
@@ -461,6 +462,7 @@ impl AppState {
             _sidecar: sidecar,
             worker_manager,
             sidecar_connected: false,
+            sidecar_reconnect_epoch: 0,
             controller: ctrl,
             active_page: WorkspacePage::Chat,
             sidebar_collapsed: false,
@@ -1319,6 +1321,7 @@ impl AppState {
 
     pub fn set_core_mode(&mut self, mode: String, cx: &mut Context<Self>) {
         self.core_mode = mode;
+        self.sidecar_reconnect_epoch = self.sidecar_reconnect_epoch.wrapping_add(1);
         self.persist_appearance_only();
         if self.core_mode == "auto" {
             self.probe_core_candidates(cx);
@@ -2355,6 +2358,7 @@ impl AppState {
     }
 
     pub fn refresh_from_sidecar(&mut self, cx: &mut Context<Self>) {
+        self.sidecar_reconnect_epoch = self.sidecar_reconnect_epoch.wrapping_add(1);
         if self.core_mode == "auto" {
             let needs_spawn = self
                 ._sidecar
@@ -4357,6 +4361,10 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             let mut consecutive_failures = 0u32;
             let mut boot_grace_ticks = 0u32;
+            let mut crash_streak = 0u32;
+            let mut last_reconnect_epoch = 0u64;
+            let mut next_respawn_at: Option<std::time::Instant> = None;
+            const MAX_AUTO_RESPAWN_STREAK: u32 = 5;
 
             loop {
                 let mut wait_ms = 5000u64;
@@ -4366,8 +4374,19 @@ impl AppState {
 
                 let _ = entity.update(cx, |this, cx| {
                     alive = true;
+                    if this.sidecar_reconnect_epoch != last_reconnect_epoch {
+                        last_reconnect_epoch = this.sidecar_reconnect_epoch;
+                        crash_streak = 0;
+                        next_respawn_at = None;
+                    }
                     if !this.sidecar_connected {
-                        wait_ms = if this.window_active { 500 } else { 5_000 };
+                        wait_ms = if crash_streak >= MAX_AUTO_RESPAWN_STREAK {
+                            10_000
+                        } else if this.window_active {
+                            500
+                        } else {
+                            5_000
+                        };
                     } else if !this.window_active && !this.is_agent_running {
                         wait_ms = 30_000;
                     }
@@ -4377,13 +4396,19 @@ impl AppState {
                             Some(sc) => !sc.is_alive(),
                             None => true,
                         };
-                        if needs_respawn {
+                        let now = std::time::Instant::now();
+                        let backoff_ready = next_respawn_at.map_or(true, |t| now >= t);
+                        if needs_respawn && crash_streak < MAX_AUTO_RESPAWN_STREAK && backoff_ready {
                             let port: u16 = std::env::var("PI_SIDECAR_PORT")
                                 .ok()
                                 .and_then(|p| p.parse().ok())
                                 .unwrap_or(38471);
                             let token = this.client.token.clone();
                             let inst = this.client.instance_id.clone();
+                            crash_streak = crash_streak.saturating_add(1);
+                            let delay_secs = (1u64 << crash_streak.min(5)).min(30);
+                            next_respawn_at =
+                                Some(now + std::time::Duration::from_secs(delay_secs));
                             if let Some(sc) = SidecarProcess::spawn_if_available(port, token, inst) {
                                 let base_url = sc.base_url();
                                 this.client =
@@ -4396,6 +4421,8 @@ impl AppState {
                                 consecutive_failures = 0;
                                 wait_ms = 400;
                                 cx.notify();
+                            } else {
+                                wait_ms = delay_secs * 1000;
                             }
                         }
                         process_alive = this
@@ -4422,6 +4449,8 @@ impl AppState {
                         if healthy {
                             consecutive_failures = 0;
                             boot_grace_ticks = 0;
+                            crash_streak = 0;
+                            next_respawn_at = None;
                             if !this.sidecar_connected {
                                 this.sidecar_connected = true;
                                 this.refresh_from_sidecar(cx);
@@ -5995,13 +6024,22 @@ impl AppState {
                     .unwrap_or_else(|| (String::new(), String::new(), Vec::new(), Vec::new()));
 
                 if let Some(last) = self.messages.last_mut() {
-                    let same_model = match (&last.model_label, &model_label) {
-                        (Some(a), Some(b)) => a == b,
-                        _ => true,
-                    };
-                    if last.role == MessageRole::Assistant && same_model {
+                    if last.role == MessageRole::Assistant {
                         let is_continuing = self.continuing_msg_id == Some(last.id);
+                        let was_placeholder = last.timestamp.as_ref() == "sending"
+                            && last.content.is_empty()
+                            && last.thinking.is_empty()
+                            && last.process_steps.is_empty()
+                            && last.tool_calls.is_empty();
                         let was_streaming = last.is_streaming;
+                        if was_placeholder {
+                            last.timestamp = SharedString::from("streaming");
+                            if let Some(lbl) = model_label.clone() {
+                                last.model_label = Some(lbl);
+                            }
+                        } else if last.model_label.is_none() {
+                            last.model_label = model_label.clone();
+                        }
                         if is_continuing {
                             last.error_message = None;
                             last.stop_reason = None;
@@ -6023,14 +6061,30 @@ impl AppState {
                                 last.thinking = SharedString::from(combined);
                             }
                         }
-                        if !snap_steps.is_empty() && last.process_steps.is_empty() {
-                            last.process_steps = snap_steps;
+                        if !snap_steps.is_empty() {
+                            if last.process_steps.is_empty() {
+                                last.process_steps = snap_steps;
+                            } else {
+                                for step in snap_steps {
+                                    if let ProcessStep::Thinking(t) = step {
+                                        if !t.trim().is_empty() {
+                                            let already_tail = matches!(
+                                                last.process_steps.last(),
+                                                Some(ProcessStep::Thinking(prev)) if prev.as_ref() == t.as_ref()
+                                            );
+                                            if !already_tail {
+                                                last.process_steps.push(ProcessStep::Thinking(t));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if !snap_tools.is_empty() && last.tool_calls.is_empty() {
                             last.tool_calls = snap_tools;
                         }
                         last.is_streaming = true;
-                        if !was_streaming {
+                        if !was_streaming && !was_placeholder {
                             last.process_message_count += 1;
                         }
                         if last.model_label.is_none() {
@@ -6153,6 +6207,14 @@ impl AppState {
                                     last.process_steps.last_mut()
                                 {
                                     *prev_t = SharedString::from(full.to_string());
+                                } else {
+                                    let already_present = last.process_steps.iter().rev().take(3).any(|s| {
+                                        matches!(s, ProcessStep::Thinking(prev) if prev.as_ref() == full)
+                                    });
+                                    if !already_present {
+                                        last.process_steps
+                                            .push(ProcessStep::Thinking(SharedString::from(full.to_string())));
+                                    }
                                 }
                             }
                         }
@@ -7501,13 +7563,11 @@ impl AppState {
 
     pub fn send_agy_command(&mut self, cmd: String, cx: &mut Context<Self>) {
         if !self.sidecar_connected {
-            self.status_banner = Some(SharedString::from("AGY commands require Pi sidecar to be connected."));
-            cx.notify();
+            self.show_error_toast("AGY commands require Pi sidecar to be connected.", cx);
             return;
         }
         let Some(sid) = self.active_session_id.clone() else {
-            self.status_banner = Some(SharedString::from("Open or start a session first to run AGY commands."));
-            cx.notify();
+            self.show_error_toast("Open or start a session first to run AGY commands.", cx);
             return;
         };
         let client = self.client.clone();
@@ -7516,16 +7576,26 @@ impl AppState {
         cx.notify();
         let app_weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let _ = client
+            let res = client
                 .send_agent_command(&sid, json!({ "type": "prompt", "message": cmd }))
                 .await;
+            if let Err(err) = res {
+                let _ = app_weak.update(cx, |s, cx| {
+                    s.agy_link_loading = false;
+                    s.suppress_next_prompt_reload = false;
+                    s.settings_deleting_keys.retain(|k| !k.starts_with("agy:"));
+                    s.show_error_toast(format!("AGY command failed: {err}"), cx);
+                });
+                return;
+            }
             smol::Timer::after(std::time::Duration::from_secs(12)).await;
             let _ = app_weak.update(cx, |s, cx| {
                 s.suppress_next_prompt_reload = false;
                 if s.agy_link_loading {
                     s.agy_link_loading = false;
+                    s.settings_deleting_keys.retain(|k| !k.starts_with("agy:"));
                     let msg = crate::i18n::tr(s.locale, "agy.refreshTimeout");
-                    s.show_toast(msg, cx);
+                    s.show_error_toast(msg, cx);
                 }
             });
         })
@@ -7740,8 +7810,23 @@ impl AppState {
         if let Some(sid) = self.active_session_id.clone() {
             if self.sidecar_connected {
                 let client = self.client.clone();
-                cx.spawn(async move |_, _| {
-                    let _ = client.set_thinking_level(&sid, level).await;
+                let entity = cx.entity().clone();
+                cx.spawn(async move |_, cx| {
+                    let res = match client.set_thinking_level(&sid, level).await {
+                        Ok(v) => Ok(v),
+                        Err(_) => {
+                            smol::Timer::after(std::time::Duration::from_millis(200)).await;
+                            client.set_thinking_level(&sid, level).await
+                        }
+                    };
+                    if let Err(err) = res {
+                        let _ = entity.update(cx, |this, cx| {
+                            this.show_error_toast(
+                                format!("Failed to save thinking level: {err}"),
+                                cx,
+                            );
+                        });
+                    }
                 })
                 .detach();
             }
@@ -8413,6 +8498,30 @@ impl AppState {
         let thinking_lvl_enum = self.thinking_level;
         let thinking_lvl = Some(self.thinking_level.as_str().to_string());
         let entity = cx.entity().clone();
+        self.is_agent_running = true;
+        let pending_reply_id = self.controller.alloc_msg_id();
+        self.messages.push(ChatMessage {
+            id: pending_reply_id,
+            entry_id: None,
+            role: MessageRole::Assistant,
+            model_label: self.selected_model.as_ref().map(ModelInfo::display_label),
+            timestamp: SharedString::from("sending"),
+            thinking: SharedString::default(),
+            process_steps: Vec::new(),
+            process_message_count: 1,
+            thinking_ms: None,
+            thinking_expanded: false,
+            content: String::new(),
+            tool_calls: Vec::new(),
+            attachments: Vec::new(),
+            is_streaming: true,
+            turn_duration_ms: None,
+            token_summary: None,
+            turn_usage: None,
+            stop_reason: None,
+            error_message: None,
+        });
+        cx.notify();
 
         let images_payload: Vec<Value> = attachments
             .iter()
@@ -8552,11 +8661,28 @@ impl AppState {
                                 this.refresh_from_sidecar(cx);
                             }
                         }
+                        if let Some(m) = this
+                            .messages
+                            .iter_mut()
+                            .find(|m| m.id == pending_reply_id && m.timestamp.as_ref() == "sending")
+                        {
+                            m.timestamp = SharedString::from("streaming");
+                        }
                         this.is_agent_running = true;
                     }
                     Err(err) => {
                         this.is_agent_running = false;
-                        this.record_assistant_error(err.to_string());
+                        if let Some(m) = this
+                            .messages
+                            .iter_mut()
+                            .find(|m| m.id == pending_reply_id && m.content.is_empty() && m.thinking.is_empty())
+                        {
+                            m.is_streaming = false;
+                            m.timestamp = current_local_hhmm();
+                            m.error_message = Some(SharedString::from(err.to_string()));
+                        } else {
+                            this.record_assistant_error(err.to_string());
+                        }
                     }
                 }
                 cx.notify();

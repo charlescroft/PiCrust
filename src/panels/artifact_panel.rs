@@ -68,7 +68,8 @@ impl ArtifactPanelView {
                 || s.show_new_session_questionnaire
                 || s.find_open
                 || s.agy_link_modal_open
-                || s.pending_ui_request.is_some();
+                || s.pending_ui_request.is_some()
+                || s.right_panel_resizing;
             if !s.right_panel_open || s.right_panel_tab != RightPanelTab::Artifact {
                 this.release_webview();
             } else if let Some(ref wv) = this.webview {
@@ -311,7 +312,8 @@ impl ArtifactPanelView {
                 || state.show_new_session_questionnaire
                 || state.find_open
                 || state.agy_link_modal_open
-                || state.pending_ui_request.is_some();
+                || state.pending_ui_request.is_some()
+                || state.right_panel_resizing;
             (
                 state.locale,
                 active_art,

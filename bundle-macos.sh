@@ -35,6 +35,7 @@ if [[ -f "$SCRIPT_DIR/dist-sidecar/server.mjs" || -f "$SCRIPT_DIR/dist-sidecar/s
   mkdir -p "$RESOURCES_DIR/sidecar"
   cp "$SCRIPT_DIR/sidecar/api-sidecar.mjs" "$RESOURCES_DIR/sidecar/"
   cp "$SCRIPT_DIR/sidecar/router-utils.mjs" "$RESOURCES_DIR/sidecar/"
+  cp "$SCRIPT_DIR/sidecar/pi-core-paths.mjs" "$RESOURCES_DIR/sidecar/"
   [[ -f "$SCRIPT_DIR/dist-sidecar/server.mjs" ]] && cp "$SCRIPT_DIR/dist-sidecar/server.mjs" "$RESOURCES_DIR/sidecar/"
   [[ -f "$SCRIPT_DIR/dist-sidecar/server.cjs" ]] && cp "$SCRIPT_DIR/dist-sidecar/server.cjs" "$RESOURCES_DIR/sidecar/"
 fi

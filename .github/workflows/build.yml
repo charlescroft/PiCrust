@@ -26,6 +26,9 @@ jobs:
       - name: Run Tests
         run: cargo test
 
+      - name: Run Sidecar Tests
+        run: node --test sidecar/
+
       - name: Build macOS .app Bundle
         run: |
           chmod +x ./bundle-macos.sh ./scripts/release-notes.sh
@@ -54,6 +57,9 @@ jobs:
 
       - name: Run Tests
         run: cargo test
+
+      - name: Run Sidecar Tests
+        run: node --test sidecar/
 
       - name: Build Windows .exe & Package
         shell: pwsh
@@ -106,6 +112,9 @@ jobs:
 
       - name: Run Tests
         run: cargo test
+
+      - name: Run Sidecar Tests
+        run: node --test sidecar/
 
       - name: Build Linux Standalone AppImage
         run: |

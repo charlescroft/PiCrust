@@ -6811,6 +6811,21 @@ function getLatestResponseModel(entries) {
   }
   return null;
 }
+function getLatestBranchModel(entries) {
+  for (let i3 = entries.length - 1; i3 >= 0; i3--) {
+    const entry = entries[i3];
+    if (entry.type === "model_change" && typeof entry.provider === "string" && typeof entry.modelId === "string") {
+      return { provider: entry.provider, modelId: entry.modelId };
+    }
+    if (entry.type === "message" && entry.message.role === "assistant") {
+      const message2 = entry.message;
+      if (typeof message2.provider === "string" && typeof message2.model === "string") {
+        return { provider: message2.provider, modelId: message2.model };
+      }
+    }
+  }
+  return null;
+}
 function getSessionSettings(entries, leafId) {
   if (leafId === null) return { thinkingLevel: "off", model: null };
   const branch = sliceActiveBranch(entries, leafId ?? null, entries.length);
@@ -6823,7 +6838,7 @@ function getSessionSettings(entries, leafId) {
   }
   return {
     thinkingLevel: thinkingLevel ?? "off",
-    model: getLatestModelChange(branch) ?? getLatestResponseModel(branch)
+    model: getLatestBranchModel(branch) ?? getLatestModelChange(branch) ?? getLatestResponseModel(branch)
   };
 }
 function buildSessionContext(entries, leafId, options2 = {}) {
@@ -19344,7 +19359,7 @@ async function startRpcSession(sessionId, sessionFile, cwd, options2 = {}) {
     const defaultModel = defaultProvider && defaultModelId ? { provider: defaultProvider, modelId: defaultModelId } : void 0;
     const branch = sessionManager.getBranch();
     const hasExistingMessages = branch.some((entry) => entry.type === "message" && entry.message.role !== "system");
-    const savedModel = hasExistingMessages ? getLatestModelChange(branch) ?? getLatestResponseModel(branch) : null;
+    const savedModel = hasExistingMessages ? getLatestBranchModel(branch) ?? getLatestModelChange(branch) ?? getLatestResponseModel(branch) : null;
     const restoredModel = savedModel ? services.modelRuntime.getModel(savedModel.provider, savedModel.modelId) : void 0;
     const chatStart = chatWorkspace && !hasExistingMessages ? resolveChatStartDefaults(readChatSettings(), scope.visible) : {};
     const initial2 = hasExistingMessages ? null : selectInitialModelScope(scope, {
@@ -20148,7 +20163,7 @@ var init_rpc_manager = __esm({
         }
       }
       shouldWaitForExtensions(type) {
-        return type === "prompt" || type === "steer" || type === "follow_up" || type === "get_commands" || type === "get_state";
+        return type === "prompt" || type === "steer" || type === "follow_up" || type === "get_commands" || type === "get_state" || type === "set_model" || type === "set_thinking_level";
       }
       async withFinalIdleReset(operation) {
         try {

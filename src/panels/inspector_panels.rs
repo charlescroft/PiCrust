@@ -109,9 +109,11 @@ pub fn render_inspector_panel(
         session_card = session_card.child(row);
     }
 
-    let known_window_tokens = stats
-        .context_window
-        .or_else(|| state.selected_model.as_ref().and_then(|m| m.context_window))
+    let known_window_tokens = state
+        .selected_model
+        .as_ref()
+        .and_then(|m| m.effective_input_limit())
+        .or(stats.context_window)
         .filter(|&w| w > 0);
 
     let est_messages_tokens: u64 = state

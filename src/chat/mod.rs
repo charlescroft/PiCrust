@@ -52,7 +52,8 @@ impl ConversationScrollerState {
         Rc<Cell<(bool, usize)>>,
         Rc<Cell<usize>>,
     ) {
-        let list_state = ListState::new(item_count, ListAlignment::Bottom, LIST_OVERDRAW);
+        let list_state = ListState::new(item_count, ListAlignment::Top, LIST_OVERDRAW)
+            .with_uniform_item_height(px(80.));
         list_state.set_follow_mode(FollowMode::Tail);
 
         let init_key = (false, item_count.saturating_sub(1));
@@ -102,7 +103,9 @@ impl ConversationScrollerState {
 
     #[inline]
     pub fn is_scrolled_up(&self) -> bool {
-        self.is_scrolled_up
+        self.list_state.max_offset_for_scrollbar().y > px(0.)
+            && !self.list_state.is_following_tail()
+            && !self.list_state.is_scrolled_to_end().unwrap_or(false)
     }
 
     pub fn is_following_tail(&self) -> bool {
@@ -114,7 +117,8 @@ impl ConversationScrollerState {
     }
 
     pub fn reset(&mut self, item_count: usize, cx: &mut Context<Self>) {
-        self.list_state.reset(item_count);
+        self.list_state
+            .reset_with_uniform_height(item_count, px(80.));
         self.list_state.set_follow_mode(FollowMode::Tail);
         self.total_items_cell.set(item_count);
         let last_ix = item_count.saturating_sub(1);
@@ -535,7 +539,7 @@ impl ChatPanel {
                                 s.remeasure(cx);
                             } else if tail_changed && count > 0 {
                                 let _ = s.remeasure_items(count - 1..count, cx);
-                                if !is_scrolled {
+                                if s.is_following_tail() {
                                     s.scroll_to_end(cx);
                                 }
                             } else {
@@ -578,8 +582,9 @@ impl ChatPanel {
                         && m.thinking.is_empty())
             });
             self.scroller.update(cx, |s, cx| {
+                let was_following = s.is_following_tail();
                 let _ = s.append(added, cx);
-                if is_new_turn_start || !s.is_scrolled_up() {
+                if is_new_turn_start || was_following {
                     s.scroll_to_end(cx);
                 }
             });
@@ -594,12 +599,12 @@ impl ChatPanel {
                 self.cached_msg_ids = ids;
             }
             self.scroller.update(cx, |s, cx| {
-                let was_scrolled_up = s.is_scrolled_up();
+                let was_following = s.is_following_tail();
                 let _ = s.splice(new_count..old_count, 0, cx);
                 if new_count > 0 {
                     let _ = s.remeasure_items(new_count - 1..new_count, cx);
                 }
-                if !was_scrolled_up {
+                if was_following {
                     s.scroll_to_end(cx);
                 }
             });
@@ -608,9 +613,6 @@ impl ChatPanel {
             let idx = new_count - 1;
             self.scroller.update(cx, |s, cx| {
                 let _ = s.remeasure_items(idx..idx + 1, cx);
-                if !s.is_scrolled_up() {
-                    s.scroll_to_end(cx);
-                }
             });
         }
 

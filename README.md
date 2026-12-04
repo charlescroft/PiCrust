@@ -132,6 +132,9 @@ pi install npm:@juicesharp/rpiv-ask-user-question
 - macOS 13.0 (Ventura) or newer (Apple Silicon & Intel supported)
 - [Rust](https://rustup.rs/) `1.80+` (stable)
 - Node.js `18+` (only required when building the optional API sidecar bundle)
+- A Pi installation (`pi` managed install or a global `@earendil-works/pi-coding-agent`); PiCrust ships no `node_modules` and resolves the Pi core at startup
+
+> If the status bar stays on **Pi Agent: Disconnected**, the sidecar could not start. Its stderr is kept at `~/.pi/agent/picrust/logs/sidecar.log`; the usual cause is a Pi core the discovery list cannot find. Set `PI_SIDECAR_NODE_PATH` to the `node_modules` directory that contains `@earendil-works/` to override discovery.
 
 ### Quick Start (Build & Run)
 
