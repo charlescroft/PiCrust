@@ -1,889 +1,601 @@
 use crate::app_state::{AppState, SettingsAddKind};
+use crate::client::types::AgyLinkAccount;
 use crate::i18n::{AppLocale, format_commas, tr};
 use crate::settings::{SETTINGS_BTN_W, SETTINGS_DROPDOWN_W};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, ColorName, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
-use gpui_kit::{App, AppContext as _, Entity, Focusable as _, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px};
+use gpui_kit::component::{
+    ActiveTheme as _, ColorName, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, AppContext as _, Context, ElementId, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
+};
 use serde_json::json;
+
+fn loading_spinner() -> Spinner {
+    Spinner::new().xsmall().icon(Icon::new(crate::icons::LoaderCircleIcon))
+}
+
+fn tag_badge(label: impl Into<SharedString>) -> Tag { Tag::secondary().small().child(label.into()) }
+
+fn color_tag(color: ColorName, label: impl Into<SharedString>) -> Tag {
+    Tag::color(color).small().child(label.into())
+}
+
+fn deleting_badge(cx: &App) -> impl IntoElement {
+    h_flex().items_center().gap_1p5().px_2().child(loading_spinner())
+        .child(div().text_xs().text_color(cx.theme().muted_foreground).child("删除中…"))
+}
+
+fn empty_count_item(locale: AppLocale) -> SettingItem {
+    SettingItem::new(tr(locale, "settings.emptySidecar"), SettingField::render(|_, _, _| tag_badge("0")))
+}
+
+fn add_button(id: &'static str, locale: AppLocale, app: &Entity<AppState>, kind: SettingsAddKind) -> Button {
+    let app = app.clone();
+    Button::new(id).primary().small().h(px(28.)).w(SETTINGS_BTN_W).icon(IconName::Plus)
+        .label(tr(locale, "settings.add"))
+        .on_click(move |_, _, cx| {
+            let kind = kind.clone();
+            app.update(cx, |s, cx| { s.settings_add_kind = Some(kind); cx.notify(); });
+        })
+}
+
+fn info_icon_btn(id: impl Into<ElementId>, locale: AppLocale, app: &Entity<AppState>, kind: SettingsAddKind) -> Button {
+    let app = app.clone();
+    Button::new(id).ghost().xsmall().h(px(22.)).w(px(22.)).icon(IconName::Info)
+        .tooltip(tr(locale, "settings.details"))
+        .on_click(move |_, _, cx| {
+            let kind = kind.clone();
+            app.update(cx, |st, cx| { st.settings_add_kind = Some(kind); cx.notify(); });
+        })
+}
+
+fn finish_ext_op(s: &mut AppState, op: &str, cx: &mut Context<AppState>) {
+    s.end_async_op(op, cx);
+    let msg = tr(s.locale, "toast.extensionUpdated");
+    s.show_success_toast(msg, cx);
+}
+
+fn async_toggle_switch(
+    id: impl Into<ElementId>,
+    checked: bool,
+    pending: bool,
+    disabled: bool,
+    on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex().items_center().gap_1p5()
+        .when(pending, |el| el.child(loading_spinner()))
+        .child(Switch::new(id).checked(checked).disabled(disabled || pending).on_click(on_click))
+}
 
 pub fn subagents_setting_page(app_state: Entity<AppState>, locale: AppLocale, cx: &App) -> SettingPage {
     let state = app_state.read(cx);
     let profiles = state.subagents.clone();
     let max_conc = state.subagent_max_concurrent;
-    let app_builtin_read = app_state.clone();
-    let app_builtin_write = app_state.clone();
-    let app_add_sub = app_state.clone();
+    let (app_builtin, app_add_sub) = (app_state.clone(), app_state.clone());
 
     let settings_group = SettingGroup::new()
         .title(tr(locale, "settings.subagents"))
         .item(SettingItem::new(
             tr(locale, "settings.builtInSubagents"),
             SettingField::render(move |_, _, cx| {
-                let checked = app_builtin_read.read(cx).subagent_built_in_enabled;
-                let is_pending = app_builtin_read.read(cx).is_async_op_pending("subagent:builtin");
-                let app_write = app_builtin_write.clone();
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .when(is_pending, |el| {
-                        el.child(
-                            Spinner::new()
-                                .xsmall()
-                                .icon(Icon::new(crate::icons::LoaderCircleIcon)),
-                        )
-                    })
-                    .child(
-                        Switch::new("subagent-builtin-switch")
-                            .checked(checked)
-                            .disabled(is_pending)
-                            .on_click(move |val: &bool, _, cx| {
-                                let val = *val;
-                                app_write.update(cx, |s, cx| {
-                                    if !s.begin_async_op("subagent:builtin", cx) {
-                                        return;
-                                    }
-                                    s.subagent_built_in_enabled = val;
-                                    let _ = crate::client::local_store::save_subagent_settings_local(
-                                        val,
-                                        s.subagent_max_concurrent,
-                                        None,
-                                    );
-                                    if s.sidecar_connected {
-                                        let client = s.client.clone();
-                                        let entity = cx.entity().clone();
-                                        cx.spawn(async move |_, cx| {
-                                            let _ = client
-                                                .set_subagent_settings(json!({ "enabled": val }))
-                                                .await;
-                                            let _ = entity.update(cx, |s, cx| {
-                                                s.end_async_op("subagent:builtin", cx);
-                                                let msg = tr(s.locale, "toast.extensionUpdated");
-                                                s.show_success_toast(msg, cx);
-                                            });
-                                        })
-                                        .detach();
-                                    } else {
-                                        s.end_async_op("subagent:builtin", cx);
-                                        let msg = tr(s.locale, "toast.extensionUpdated");
-                                        s.show_success_toast(msg, cx);
-                                    }
-                                    cx.notify();
-                                });
-                            }),
-                    )
+                let (checked, is_pending) = {
+                    let s = app_builtin.read(cx);
+                    (s.subagent_built_in_enabled, s.is_async_op_pending("subagent:builtin"))
+                };
+                let app_w = app_builtin.clone();
+                async_toggle_switch("subagent-builtin-switch", checked, is_pending, false, move |val, _, cx| {
+                    let val = *val;
+                    app_w.update(cx, |s, cx| {
+                        if !s.begin_async_op("subagent:builtin", cx) { return; }
+                        s.subagent_built_in_enabled = val;
+                        let _ = crate::client::local_store::save_subagent_settings_local(val, s.subagent_max_concurrent, None);
+                        if s.sidecar_connected {
+                            let (client, entity) = (s.client.clone(), cx.entity().clone());
+                            cx.spawn(async move |_, cx| {
+                                let _ = client.set_subagent_settings(json!({ "enabled": val })).await;
+                                let _ = entity.update(cx, |s, cx| finish_ext_op(s, "subagent:builtin", cx));
+                            }).detach();
+                        } else {
+                            finish_ext_op(s, "subagent:builtin", cx);
+                        }
+                        cx.notify();
+                    });
+                })
             }),
         ))
-        .item(
-            SettingItem::new(
-                tr(locale, "settings.maxConcurrentSubagents"),
-                SettingField::render(move |_, _, _| {
-                    Tag::secondary()
-                        .small()
-                        .child(SharedString::from(format_commas(max_conc)))
-                }),
-            ),
-        )
-        .item(
-            SettingItem::new(
-                tr(locale, "settings.addSubagent"),
-                SettingField::render(move |_, _, _| {
-                    let app_btn = app_add_sub.clone();
-                    Button::new("add-subagent-btn")
-                        .primary()
-                        .small()
-                        .h(px(28.))
-                        .w(SETTINGS_BTN_W)
-                        .icon(IconName::Plus)
-                        .label(tr(locale, "settings.add"))
-                        .on_click(move |_, _, cx| {
-                            app_btn.update(cx, |s, cx| {
-                                s.settings_add_kind = Some(SettingsAddKind::SubagentProfile);
-                                cx.notify();
-                            });
-                        })
-                }),
-            ),
-        );
+        .item(SettingItem::new(
+            tr(locale, "settings.maxConcurrentSubagents"),
+            SettingField::render(move |_, _, _| tag_badge(format_commas(max_conc))),
+        ))
+        .item(SettingItem::new(
+            tr(locale, "settings.addSubagent"),
+            SettingField::render(move |_, _, _| add_button("add-subagent-btn", locale, &app_add_sub, SettingsAddKind::SubagentProfile)),
+        ));
 
     let mut group = SettingGroup::new().title(tr(locale, "settings.subagentProfiles"));
-
     if profiles.is_empty() {
-        group = group.item(SettingItem::new(
-            tr(locale, "settings.emptySidecar"),
-            SettingField::render(|_, _, _| Tag::secondary().small().child(SharedString::from("0"))),
-        ));
+        group = group.item(empty_count_item(locale));
     } else {
         for p in profiles {
-            let name = p.name.clone();
-            let scope = p.scope.clone();
+            let (name, scope) = (p.name.clone(), p.scope.clone());
             let title = p.display_name.clone().unwrap_or_else(|| p.name.clone());
             let model_str = p.model.clone().unwrap_or_default();
-            let scope_for_desc = scope.clone();
             let desc_for_search = format!("{scope} · {model_str} · {}", p.description);
-            let app_read = app_state.clone();
-            let app_write = app_state.clone();
-            let name_read = name.clone();
-            let scope_read = scope.clone();
+            let desc = if model_str.is_empty() { scope.clone() } else { model_str };
+            let app = app_state.clone();
 
             group = group.item(
                 SettingItem::new(
                     SharedString::from(title),
                     SettingField::render(move |_, _, cx| {
-                        let op_key = format!("subagent:toggle:{scope_read}:{name_read}");
-                        let checked = app_read
-                            .read(cx)
-                            .subagents
-                            .iter()
-                            .find(|x| x.name == name_read && x.scope == scope_read)
-                            .map(|x| x.enabled)
-                            .unwrap_or(true);
-                        let is_pending = app_read.read(cx).is_async_op_pending(&op_key);
-                        let n = name.clone();
-                        let sc = scope.clone();
-                        let app_w = app_write.clone();
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .when(is_pending, |el| {
-                                el.child(
-                                    Spinner::new()
-                                        .xsmall()
-                                        .icon(Icon::new(crate::icons::LoaderCircleIcon)),
-                                )
-                            })
-                            .child(
-                                Switch::new(SharedString::from(format!("subagent-sw-{scope_read}-{name_read}")))
-                                    .checked(checked)
-                                    .disabled(is_pending)
-                                    .on_click(move |val: &bool, _, cx| {
-                                        let val = *val;
-                                        let n = n.clone();
-                                        let sc = sc.clone();
-                                        let op = op_key.clone();
-                                        app_w.update(cx, |s, cx| {
-                                            if !s.begin_async_op(op.clone(), cx) {
-                                                return;
-                                            }
-                                            if let Some(target) = s
-                                                .subagents
-                                                .iter_mut()
-                                                .find(|x| x.name == n && x.scope == sc)
-                                            {
-                                                target.enabled = val;
-                                            }
-                                            let cwd = s.active_cwd.to_string_lossy().into_owned();
-                                            let _ = crate::client::local_store::save_subagent_profile_local(
-                                                Some(&cwd),
-                                                &json!({
-                                                    "cwd": cwd,
-                                                    "scope": sc,
-                                                    "name": n,
-                                                    "enabled": val,
-                                                }),
-                                            );
-                                            if s.sidecar_connected {
-                                                let client = s.client.clone();
-                                                let entity = cx.entity().clone();
-                                                cx.spawn(async move |_, cx| {
-                                                    let _ = client
-                                                        .toggle_subagent_profile(json!({
-                                                            "cwd": cwd,
-                                                            "scope": sc,
-                                                            "name": n,
-                                                            "enabled": val,
-                                                        }))
-                                                        .await;
-                                                    let _ = entity.update(cx, |s, cx| {
-                                                        s.end_async_op(&op, cx);
-                                                        let msg = tr(s.locale, "toast.extensionUpdated");
-                                                        s.show_success_toast(msg, cx);
-                                                    });
-                                                })
-                                                .detach();
-                                            } else {
-                                                s.end_async_op(&op, cx);
-                                                let msg = tr(s.locale, "toast.extensionUpdated");
-                                                s.show_success_toast(msg, cx);
-                                            }
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
+                        let op_key = format!("subagent:toggle:{scope}:{name}");
+                        let (checked, is_pending) = {
+                            let s = app.read(cx);
+                            let en = s.subagents.iter().find(|x| x.name == name && x.scope == scope).map(|x| x.enabled).unwrap_or(true);
+                            (en, s.is_async_op_pending(&op_key))
+                        };
+                        let (n, sc, app_w) = (name.clone(), scope.clone(), app.clone());
+                        async_toggle_switch(
+                            SharedString::from(format!("subagent-sw-{scope}-{name}")),
+                            checked, is_pending, false,
+                            move |val, _, cx| {
+                                let (val, n, sc, op) = (*val, n.clone(), sc.clone(), op_key.clone());
+                                app_w.update(cx, |s, cx| {
+                                    if !s.begin_async_op(op.clone(), cx) { return; }
+                                    if let Some(t) = s.subagents.iter_mut().find(|x| x.name == n && x.scope == sc) { t.enabled = val; }
+                                    let cwd = s.active_cwd.to_string_lossy().into_owned();
+                                    let payload = json!({ "cwd": cwd, "scope": sc, "name": n, "enabled": val });
+                                    let _ = crate::client::local_store::save_subagent_profile_local(Some(&cwd), &payload);
+                                    if s.sidecar_connected {
+                                        let (client, entity) = (s.client.clone(), cx.entity().clone());
+                                        cx.spawn(async move |_, cx| {
+                                            let _ = client.toggle_subagent_profile(payload).await;
+                                            let _ = entity.update(cx, |s, cx| finish_ext_op(s, &op, cx));
+                                        }).detach();
+                                    } else {
+                                        finish_ext_op(s, &op, cx);
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        )
                     }),
                 )
-                .description(if model_str.is_empty() {
-                    scope_for_desc
-                } else {
-                    model_str.clone()
-                })
+                .description(desc)
                 .keywords([desc_for_search]),
             );
         }
     }
 
-    SettingPage::new(tr(locale, "settings.subagents"))
-        .icon(IconName::Bot)
-        .group(settings_group)
-        .group(group)
+    SettingPage::new(tr(locale, "settings.subagents")).icon(IconName::Bot).group(settings_group).group(group)
 }
 
 pub fn skills_setting_page(app_state: Entity<AppState>, locale: AppLocale, cx: &App) -> SettingPage {
     let skills = app_state.read(cx).skills.clone();
     let app_add_skill = app_state.clone();
-
     let mut group = SettingGroup::new()
         .title(tr(locale, "settings.skillsTitle"))
-        .item(
-            SettingItem::new(
-                tr(locale, "settings.installSkill"),
-                SettingField::render(move |_, _, _| {
-                    let app_btn = app_add_skill.clone();
-                    Button::new("add-skill-btn")
-                        .primary()
-                        .small()
-                        .h(px(28.))
-                        .w(SETTINGS_BTN_W)
-                        .icon(IconName::Plus)
-                        .label(tr(locale, "settings.add"))
-                        .on_click(move |_, _, cx| {
-                            app_btn.update(cx, |s, cx| {
-                                s.settings_add_kind = Some(SettingsAddKind::Skill);
-                                cx.notify();
-                            });
-                        })
-                }),
-            ),
-        );
+        .item(SettingItem::new(
+            tr(locale, "settings.installSkill"),
+            SettingField::render(move |_, _, _| add_button("add-skill-btn", locale, &app_add_skill, SettingsAddKind::Skill)),
+        ));
 
     if skills.is_empty() {
-        group = group.item(SettingItem::new(
-            tr(locale, "settings.emptySidecar"),
-            SettingField::render(|_, _, _| Tag::secondary().small().child(SharedString::from("0"))),
-        ));
+        group = group.item(empty_count_item(locale));
     } else {
         for s in skills {
-            let name = s.name.clone();
-            let source = s.source.clone();
-            let desc = s.description.clone();
-            let app_read = app_state.clone();
-            let app_write = app_state.clone();
-            let name_read = name.clone();
-            let file_path_view = s.file_path.clone();
-            let source_for_search = s.source.clone();
-
-            let skill_info_item = s.clone();
-            let app_info = app_state.clone();
+            let (desc, source_for_search, app) = (s.description.clone(), s.source.clone(), app_state.clone());
             group = group.item(
                 SettingItem::render(move |_, _, cx| {
-                    let enabled = app_read
-                        .read(cx)
-                        .skills
-                        .iter()
-                        .find(|x| x.name == name_read)
-                        .map(|x| x.enabled)
-                        .unwrap_or(true);
-                    let app_w = app_write.clone();
-                    let n = name.clone();
-                    let fp_for_switch = file_path_view.clone();
-                    let app_info_click = app_info.clone();
-                    let skill_for_click = skill_info_item.clone();
-                    let n_title = n.clone();
-
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
+                    let skill_op = format!("skill:toggle:{}", s.name);
+                    let (enabled, is_pending) = {
+                        let st = app.read(cx);
+                        let en = st.skills.iter().find(|x| x.name == s.name).map(|x| x.enabled).unwrap_or(true);
+                        (en, st.is_async_op_pending(&skill_op))
+                    };
+                    let (app_w, n, fp) = (app.clone(), s.name.clone(), s.file_path.clone());
+                    h_flex().w_full().items_center().justify_between().gap_2()
                         .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_medium()
-                                        .text_color(cx.theme().foreground)
-                                        .child(SharedString::from(n_title)),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("skill-info-{}", n)))
-                                        .ghost()
-                                        .xsmall()
-                                        .h(px(22.))
-                                        .w(px(22.))
-                                        .icon(IconName::Info)
-                                        .tooltip(tr(locale, "settings.details"))
-                                        .on_click(move |_, _, cx| {
-                                            app_info_click.update(cx, |st, cx| {
-                                                st.settings_add_kind = Some(SettingsAddKind::SkillInfo(skill_for_click.clone()));
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
+                            h_flex().items_center().gap_1p5()
+                                .child(div().text_sm().font_medium().text_color(cx.theme().foreground).child(SharedString::from(s.name.clone())))
+                                .child(info_icon_btn(SharedString::from(format!("skill-info-{}", s.name)), locale, &app, SettingsAddKind::SkillInfo(s.clone()))),
                         )
                         .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Tag::secondary().small().child(SharedString::from(source.clone())))
-                                .child({
-                                    let skill_op = format!("skill:toggle:{n}");
-                                    let is_pending = app_w.read(cx).is_async_op_pending(&skill_op);
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .when(is_pending, |el| {
-                                            el.child(
-                                                Spinner::new()
-                                                    .xsmall()
-                                                    .icon(Icon::new(crate::icons::LoaderCircleIcon)),
-                                            )
-                                        })
-                                        .child(
-                                            Switch::new(SharedString::from(format!("skill-switch-{}", n)))
-                                                .checked(enabled)
-                                                .disabled(is_pending)
-                                                .on_click(move |checked: &bool, _, cx| {
-                                                    let val = *checked;
-                                                    let n = n.clone();
-                                                    let fp = fp_for_switch.clone();
-                                                    let op = skill_op.clone();
-                                                    app_w.update(cx, |st, cx| {
-                                                        if !st.begin_async_op(op.clone(), cx) {
-                                                            return;
-                                                        }
-                                                        if let Some(target) = st.skills.iter_mut().find(|x| x.name == n) {
-                                                            target.enabled = val;
-                                                            target.disable_model_invocation = !val;
-                                                        }
-                                                        if !fp.is_empty() {
-                                                            let _ = crate::client::local_store::toggle_skill_file_local(
-                                                                std::path::Path::new(&fp),
-                                                                !val,
-                                                            );
-                                                        }
-                                                        if st.sidecar_connected && !fp.is_empty() {
-                                                            let client = st.client.clone();
-                                                            let entity = cx.entity().clone();
-                                                            cx.spawn(async move |_, cx| {
-                                                                let _ = client.toggle_skill(&fp, !val).await;
-                                                                let _ = entity.update(cx, |s, cx| {
-                                                                    s.end_async_op(&op, cx);
-                                                                    let msg = tr(s.locale, "toast.extensionUpdated");
-                                                                    s.show_success_toast(msg, cx);
-                                                                });
-                                                            })
-                                                            .detach();
-                                                        } else {
-                                                            st.end_async_op(&op, cx);
-                                                            let msg = tr(st.locale, "toast.extensionUpdated");
-                                                            st.show_success_toast(msg, cx);
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        )
-                                }),
+                            h_flex().items_center().gap_2()
+                                .child(tag_badge(s.source.clone()))
+                                .child(async_toggle_switch(
+                                    SharedString::from(format!("skill-switch-{}", s.name)),
+                                    enabled, is_pending, false,
+                                    move |checked, _, cx| {
+                                        let (val, n, fp, op) = (*checked, n.clone(), fp.clone(), skill_op.clone());
+                                        app_w.update(cx, |st, cx| {
+                                            if !st.begin_async_op(op.clone(), cx) { return; }
+                                            if let Some(t) = st.skills.iter_mut().find(|x| x.name == n) {
+                                                t.enabled = val;
+                                                t.disable_model_invocation = !val;
+                                            }
+                                            if !fp.is_empty() {
+                                                let _ = crate::client::local_store::toggle_skill_file_local(std::path::Path::new(&fp), !val);
+                                            }
+                                            if st.sidecar_connected && !fp.is_empty() {
+                                                let (client, entity) = (st.client.clone(), cx.entity().clone());
+                                                cx.spawn(async move |_, cx| {
+                                                    let _ = client.toggle_skill(&fp, !val).await;
+                                                    let _ = entity.update(cx, |s, cx| finish_ext_op(s, &op, cx));
+                                                }).detach();
+                                            } else {
+                                                finish_ext_op(st, &op, cx);
+                                            }
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
                         )
-                })
-                .keywords([desc, source_for_search.clone()]),
+                }).keywords([desc, source_for_search]),
             );
         }
     }
 
-    SettingPage::new(tr(locale, "settings.skills"))
-        .icon(IconName::BookOpen)
-        .group(group)
+    SettingPage::new(tr(locale, "settings.skills")).icon(IconName::BookOpen).group(group)
 }
 
 pub fn plugins_setting_page(app_state: Entity<AppState>, locale: AppLocale, cx: &App) -> SettingPage {
     let plugins = app_state.read(cx).plugins.clone();
-    let app_add_plugin = app_state.clone();
-    let app_upd_all = app_state.clone();
-
+    let app_mgmt = app_state.clone();
     let mut group = SettingGroup::new()
         .title(tr(locale, "settings.pluginsTitle"))
-        .item(
-            SettingItem::new(
-                tr(locale, "settings.pluginManagement"),
-                SettingField::render({
-                    let app_btn = app_add_plugin.clone();
-                    let app_upd = app_upd_all.clone();
-                    let app_read_btn = app_state.clone();
-                    move |_, _, cx| {
-                        let is_upd = app_read_btn.read(cx).plugins_updating;
-                        let app_btn = app_btn.clone();
-                        let app_upd = app_upd.clone();
-                        h_flex()
-                            .w_full()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("add-plugin-btn")
-                                    .primary()
-                                    .small()
-                                    .h(px(28.))
-                                    .w(SETTINGS_BTN_W)
-                                    .icon(IconName::Plus)
-                                    .label(tr(locale, "settings.add"))
-                                    .on_click(move |_, _, cx| {
-                                        app_btn.update(cx, |s, cx| {
-                                            s.settings_add_kind = Some(SettingsAddKind::Plugin);
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                            .child({
-                            Button::new("update-all-plugins-btn")
-                                .outline()
-                                .small()
-                                .h(px(28.))
-                                .w(SETTINGS_BTN_W)
-                                .disabled(is_upd)
-                                .loading(is_upd)
-                                .loading_icon(Icon::new(crate::icons::LoaderCircleIcon))
-                                .icon(IconName::RefreshCw)
-                                .label(if is_upd {
-                                    tr(locale, "settings.updating")
-                                } else {
-                                    tr(locale, "settings.updateAll")
-                                })
-                                .on_click(move |_, _, cx| {
-                                    app_upd.update(cx, |s, cx| {
-                                        if s.sidecar_connected && !s.plugins_updating {
-                                            s.plugins_updating = true;
-                                            cx.notify();
-                                            let client = s.client.clone();
-                                            let cwd = s.active_cwd.to_string_lossy().into_owned();
-                                            let entity = cx.entity().clone();
-                                            cx.spawn(async move |_, cx| {
-                                                let res = client
-                                                    .plugin_action(json!({
-                                                        "cwd": cwd,
-                                                        "action": "update",
-                                                    }))
-                                                    .await;
-                                                let _ = entity.update(cx, |s, cx| {
-                                                    s.plugins_updating = false;
-                                                    if let Ok(val) = res {
-                                                        s.apply_plugins_response(&val);
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
-                                        }
-                                    });
-                                })
-                        })
-                    }
-                }),
-            ),
-        );
+        .item(SettingItem::new(
+            tr(locale, "settings.pluginManagement"),
+            SettingField::render(move |_, _, cx| {
+                let is_upd = app_mgmt.read(cx).plugins_updating;
+                let app_upd = app_mgmt.clone();
+                h_flex().w_full().justify_end().gap_2()
+                    .child(add_button("add-plugin-btn", locale, &app_mgmt, SettingsAddKind::Plugin))
+                    .child(
+                        Button::new("update-all-plugins-btn").outline().small().h(px(28.)).w(SETTINGS_BTN_W)
+                            .disabled(is_upd).loading(is_upd).loading_icon(Icon::new(crate::icons::LoaderCircleIcon))
+                            .icon(IconName::RefreshCw)
+                            .label(if is_upd { tr(locale, "settings.updating") } else { tr(locale, "settings.updateAll") })
+                            .on_click(move |_, _, cx| {
+                                app_upd.update(cx, |s, cx| {
+                                    if s.sidecar_connected && !s.plugins_updating {
+                                        s.plugins_updating = true;
+                                        cx.notify();
+                                        let (client, entity) = (s.client.clone(), cx.entity().clone());
+                                        let cwd = s.active_cwd.to_string_lossy().into_owned();
+                                        cx.spawn(async move |_, cx| {
+                                            let res = client.plugin_action(json!({ "cwd": cwd, "action": "update" })).await;
+                                            let _ = entity.update(cx, |s, cx| {
+                                                s.plugins_updating = false;
+                                                if let Ok(val) = res { s.apply_plugins_response(&val); }
+                                                cx.notify();
+                                            });
+                                        }).detach();
+                                    }
+                                });
+                            }),
+                    )
+            }),
+        ));
 
     if plugins.is_empty() {
-        let is_loading = app_state.read(cx).settings_loading;
-        if is_loading {
+        if app_state.read(cx).settings_loading {
             group = group.item(SettingItem::new(
                 "Loading plugins…",
-                SettingField::render(|_, _, _| {
-                    Spinner::new().icon(Icon::new(crate::icons::LoaderCircleIcon))
-                }),
+                SettingField::render(|_, _, _| Spinner::new().icon(Icon::new(crate::icons::LoaderCircleIcon))),
             ));
         } else {
-            group = group.item(SettingItem::new(
-                tr(locale, "settings.emptySidecar"),
-                SettingField::render(|_, _, _| Tag::secondary().small().child(SharedString::from("0"))),
-            ));
+            group = group.item(empty_count_item(locale));
         }
     } else {
         for (idx, p) in plugins.into_iter().enumerate() {
-            let name = p.name.clone();
-            let source = p.source.clone();
-            let scope = p.scope.clone();
-            let ver = p.version.clone();
-            let summary = p.resource_summary.clone();
-            let desc_text = p.description.clone().unwrap_or_default();
-            let mut desc_parts = vec![scope.clone()];
-            if !summary.is_empty() {
-                desc_parts.push(summary);
-            }
-            if !desc_text.is_empty() {
-                desc_parts.push(desc_text);
-            }
-            let app_read = app_state.clone();
-            let app_write = app_state.clone();
-            let src_read = source.clone();
-            let sc_read = scope.clone();
-
-            let plugin_info_item = p.clone();
-            let app_info = app_state.clone();
+            let mut desc_parts = vec![p.scope.clone()];
+            if !p.resource_summary.is_empty() { desc_parts.push(p.resource_summary.clone()); }
+            if let Some(ref d) = p.description { if !d.is_empty() { desc_parts.push(d.clone()); } }
+            let app = app_state.clone();
             group = group.item(
                 SettingItem::render(move |_, _, cx| {
-                    let enabled_now = app_read
-                        .read(cx)
-                        .plugins
-                        .iter()
-                        .find(|x| x.source == src_read && x.scope == sc_read)
-                        .map(|x| x.enabled)
-                        .unwrap_or(true);
-                    let app_w = app_write.clone();
-                    let src_w = source.clone();
-                    let sc_w = scope.clone();
-                    let app_info_click = app_info.clone();
-                    let plugin_for_click = plugin_info_item.clone();
-                    let name_title = name.clone();
+                    let del_key = format!("plugin:{}", p.source);
+                    let plug_op = format!("plugin:toggle:{}:{}", p.scope, p.source);
+                    let (enabled_now, is_updating, is_deleting, is_toggling) = {
+                        let st = app.read(cx);
+                        let en = st.plugins.iter().find(|x| x.source == p.source && x.scope == p.scope).map(|x| x.enabled).unwrap_or(true);
+                        (en, st.plugins_updating, st.settings_deleting_keys.contains(&del_key), st.is_async_op_pending(&plug_op))
+                    };
+                    let src_kind = if p.source.starts_with("npm:") { "npm" }
+                        else if p.source.starts_with("git:") || p.source.starts_with("http") || p.source.ends_with(".git") { "git" }
+                        else { "local" };
+                    let (app_sw, src_sw, sc_sw) = (app.clone(), p.source.clone(), p.scope.clone());
+                    let (app_del, src_del, sc_del, pname_del) = (app.clone(), p.source.clone(), p.scope.clone(), p.name.clone());
 
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
+                    h_flex().w_full().items_center().justify_between().gap_2()
                         .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_medium()
-                                        .text_color(cx.theme().foreground)
-                                        .child(SharedString::from(name_title)),
-                                )
-                                .child(
-                                    Button::new(("plugin-info-btn", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .h(px(22.))
-                                        .w(px(22.))
-                                        .icon(IconName::Info)
-                                        .tooltip(tr(locale, "settings.details"))
-                                        .on_click(move |_, _, cx| {
-                                            app_info_click.update(cx, |st, cx| {
-                                                st.settings_add_kind = Some(SettingsAddKind::PluginInfo(plugin_for_click.clone()));
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                                .children(app_read.read(cx).plugins_updating.then(|| {
-                                    Spinner::new()
-                                        .icon(Icon::new(crate::icons::LoaderCircleIcon))
-                                        .xsmall()
-                                        .color(cx.theme().primary)
-                                }))
+                            h_flex().items_center().gap_1p5()
+                                .child(div().text_sm().font_medium().text_color(cx.theme().foreground).child(SharedString::from(p.name.clone())))
+                                .child(info_icon_btn(("plugin-info-btn", idx), locale, &app, SettingsAddKind::PluginInfo(p.clone())))
+                                .children(is_updating.then(|| loading_spinner().color(cx.theme().primary))),
                         )
-                        .child({
-                            let src_for_del = src_w.clone();
-                            let sc_for_del = sc_w.clone();
-                            let app_del = app_w.clone();
-                            let source_tag = if src_w.starts_with("npm:") {
-                                "npm".to_string()
-                            } else {
-                                src_w.clone()
-                            };
-
-                            h_flex()
-                                .flex_wrap()
-                                .justify_end()
-                                .gap_2()
-                                .items_center()
-                                .child(Tag::secondary().small().child(SharedString::from(
-                                    if src_w.starts_with("npm:") {
-                                        "npm".to_string()
-                                    } else if src_w.starts_with("git:") || src_w.starts_with("http") || src_w.ends_with(".git") {
-                                        "git".to_string()
-                                    } else {
-                                        "local".to_string()
-                                    }
-                                )))
-                                .child(Tag::secondary().small().child(SharedString::from(format!("v{}", ver))))
-                                .when(
-                                    app_del
-                                        .read(cx)
-                                        .settings_deleting_keys
-                                        .contains(&format!("plugin:{}", src_for_del)),
-                                    |el| {
-                                        el.child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .px_2()
-                                                .child(
-                                                    Spinner::new()
-                                                        .xsmall()
-                                                        .icon(Icon::new(crate::icons::LoaderCircleIcon)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child("删除中…"),
-                                                ),
-                                        )
-                                    },
-                                )
-                                .child({
-                                    let plug_op = format!("plugin:toggle:{sc_w}:{src_w}");
-                                    let is_plug_toggling = app_del.read(cx).is_async_op_pending(&plug_op);
-                                    let is_plug_deleting = app_del
-                                        .read(cx)
-                                        .settings_deleting_keys
-                                        .contains(&format!("plugin:{}", src_for_del));
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .when(is_plug_toggling, |el| {
-                                            el.child(
-                                                Spinner::new()
-                                                    .xsmall()
-                                                    .icon(Icon::new(crate::icons::LoaderCircleIcon)),
-                                            )
-                                        })
-                                        .child(
-                                            Switch::new(SharedString::from(format!("plugin-sw-{}", idx)))
-                                                .checked(enabled_now)
-                                                .disabled(is_plug_deleting || is_plug_toggling)
-                                                .on_click(move |checked: &bool, _, cx| {
-                                                    let next = *checked;
-                                                    let src = src_w.clone();
-                                                    let sc = sc_w.clone();
-                                                    let op = plug_op.clone();
-                                                    app_w.update(cx, |s, cx| {
-                                                        if !s.begin_async_op(op.clone(), cx) {
-                                                            return;
-                                                        }
-                                                        if let Some(target) = s
-                                                            .plugins
-                                                            .iter_mut()
-                                                            .find(|x| x.source == src && x.scope == sc)
-                                                        {
-                                                            target.enabled = next;
-                                                            target.status = if next {
-                                                                "loaded".to_string()
-                                                            } else {
-                                                                "disabled".to_string()
-                                                            };
-                                                        }
-                                                        if s.sidecar_connected {
-                                                            let client = s.client.clone();
-                                                            let cwd = s.active_cwd.to_string_lossy().into_owned();
-                                                            let entity = cx.entity().clone();
-                                                            cx.spawn(async move |_, cx| {
-                                                                let res = client
-                                                                    .plugin_action(json!({
-                                                                        "cwd": cwd,
-                                                                        "action": if next { "enable" } else { "disable" },
-                                                                        "source": src,
-                                                                        "scope": sc,
-                                                                    }))
-                                                                    .await;
-                                                                let _ = entity.update(cx, |s, cx| {
-                                                                    s.end_async_op(&op, cx);
-                                                                    if let Ok(res) = res {
-                                                                        s.apply_plugins_response(&res);
-                                                                    }
-                                                                    let msg = tr(s.locale, "toast.extensionUpdated");
-                                                                    s.show_success_toast(msg, cx);
-                                                                });
-                                                            })
-                                                            .detach();
-                                                        } else {
-                                                            s.end_async_op(&op, cx);
-                                                            let msg = tr(s.locale, "toast.extensionUpdated");
-                                                            s.show_success_toast(msg, cx);
-                                                        }
-                                                        cx.notify();
+                        .child(
+                            h_flex().flex_wrap().justify_end().gap_2().items_center()
+                                .child(tag_badge(src_kind))
+                                .child(tag_badge(format!("v{}", p.version)))
+                                .when(is_deleting, |el| el.child(deleting_badge(cx)))
+                                .child(async_toggle_switch(
+                                    SharedString::from(format!("plugin-sw-{idx}")),
+                                    enabled_now, is_toggling, is_deleting,
+                                    move |checked, _, cx| {
+                                        let (next, src, sc, op) = (*checked, src_sw.clone(), sc_sw.clone(), plug_op.clone());
+                                        app_sw.update(cx, |s, cx| {
+                                            if !s.begin_async_op(op.clone(), cx) { return; }
+                                            if let Some(t) = s.plugins.iter_mut().find(|x| x.source == src && x.scope == sc) {
+                                                t.enabled = next;
+                                                t.status = if next { "loaded" } else { "disabled" }.to_string();
+                                            }
+                                            if s.sidecar_connected {
+                                                let (client, entity) = (s.client.clone(), cx.entity().clone());
+                                                let cwd = s.active_cwd.to_string_lossy().into_owned();
+                                                cx.spawn(async move |_, cx| {
+                                                    let res = client.plugin_action(json!({
+                                                        "cwd": cwd, "action": if next { "enable" } else { "disable" }, "source": src, "scope": sc,
+                                                    })).await;
+                                                    let _ = entity.update(cx, |s, cx| {
+                                                        if let Ok(res) = res { s.apply_plugins_response(&res); }
+                                                        finish_ext_op(s, &op, cx);
                                                     });
-                                                }),
-                                        )
-                                })
-                                .child({
-                                    let app_del_read = app_del.clone();
-                                    let is_row_deleting = app_del_read
-                                        .read(cx)
-                                        .settings_deleting_keys
-                                        .contains(&format!("plugin:{}", src_for_del));
-                                    let is_busy = app_del_read.read(cx).plugins_updating;
-                                    let name_for_del = name.clone();
-                                    Button::new(("del-plugin", idx))
-                                        .ghost()
-                                        .small()
-                                        .h(px(26.))
-                                        .w(px(26.))
-                                        .icon(Icon::new(crate::icons::TrashIcon))
-                                        .text_color(cx.theme().danger)
-                                        .disabled(is_row_deleting || is_busy)
-                                        .tooltip(tr(locale, "settings.deleteGroup"))
+                                                }).detach();
+                                            } else {
+                                                finish_ext_op(s, &op, cx);
+                                            }
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(
+                                    Button::new(("del-plugin", idx)).ghost().small().h(px(26.)).w(px(26.))
+                                        .icon(Icon::new(crate::icons::TrashIcon)).text_color(cx.theme().danger)
+                                        .disabled(is_deleting || is_updating).tooltip(tr(locale, "settings.deleteGroup"))
                                         .on_click(move |_, _, cx| {
-                                            let src = src_for_del.clone();
-                                            let sc = sc_for_del.clone();
-                                            let pname = name_for_del.clone();
-                                            let del_key = format!("plugin:{src}");
+                                            let (src, sc, pname, dk) = (src_del.clone(), sc_del.clone(), pname_del.clone(), del_key.clone());
                                             app_del.update(cx, |s, cx| {
                                                 if s.sidecar_connected && !s.plugins_updating {
                                                     s.plugins_updating = true;
-                                                    s.settings_deleting_keys.insert(del_key.clone());
+                                                    s.settings_deleting_keys.insert(dk.clone());
                                                     s.status_banner = Some(SharedString::from(format!("Removing {pname}…")));
                                                     cx.notify();
-                                                    let client = s.client.clone();
+                                                    let (client, entity) = (s.client.clone(), cx.entity().clone());
                                                     let cwd = s.active_cwd.to_string_lossy().into_owned();
-                                                    let entity = cx.entity().clone();
                                                     cx.spawn(async move |_, cx| {
-                                                        let res = client
-                                                            .plugin_action(json!({
-                                                                "cwd": cwd,
-                                                                "action": "remove",
-                                                                "source": src,
-                                                                "scope": sc,
-                                                            }))
-                                                            .await;
+                                                        let res = client.plugin_action(json!({ "cwd": cwd, "action": "remove", "source": src, "scope": sc })).await;
                                                         let _ = entity.update(cx, |s, cx| {
                                                             s.plugins_updating = false;
-                                                            s.settings_deleting_keys.remove(&del_key);
+                                                            s.settings_deleting_keys.remove(&dk);
                                                             match res {
-                                                                Ok(val) => {
-                                                                    s.apply_plugins_response(&val);
-                                                                    s.show_success_toast(format!("Removed plugin: {pname}"), cx);
-                                                                }
-                                                                Err(err) => {
-                                                                    s.show_error_toast(format!("Failed to remove {pname}: {err}"), cx);
-                                                                }
+                                                                Ok(val) => { s.apply_plugins_response(&val); s.show_success_toast(format!("Removed plugin: {pname}"), cx); }
+                                                                Err(err) => s.show_error_toast(format!("Failed to remove {pname}: {err}"), cx),
                                                             }
                                                             cx.notify();
                                                         });
-                                                    })
-                                                    .detach();
+                                                    }).detach();
                                                 }
                                             });
-                                        })
-                                        .into_any_element()
-                                })
-                        })
-                })
-                .keywords([desc_parts.join(" · ")]),
+                                        }),
+                                ),
+                        )
+                }).keywords([desc_parts.join(" · ")]),
             );
         }
     }
 
-    SettingPage::new(tr(locale, "settings.plugins"))
-        .icon(IconName::HardDrive)
-        .group(group)
+    SettingPage::new(tr(locale, "settings.plugins")).icon(IconName::HardDrive).group(group)
+}
+
+fn render_agy_quota_bar(
+    idx: usize, qidx: usize, series: &'static str, window_label: &'static str,
+    pct_opt: Option<i32>, reset_opt: Option<String>, cx: &App,
+) -> impl IntoElement {
+    let pct = pct_opt.unwrap_or(0).clamp(0, 100);
+    let pct_text = pct_opt.map(|p| format!("{p}%")).unwrap_or_else(|| "—".to_string());
+    let reset_text = reset_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("—").to_string();
+    let bar_color = if pct >= 66 { cx.theme().success } else if pct >= 33 { cx.theme().warning } else { cx.theme().danger };
+
+    v_flex().w_full().gap_1()
+        .child(
+            h_flex().w_full().items_center().justify_between().text_xs()
+                .child(
+                    h_flex().items_center().gap_2()
+                        .child(div().font_medium().text_color(cx.theme().foreground).child(series))
+                        .child(tag_badge(window_label))
+                        .child(h_flex().items_center().gap_1().text_color(cx.theme().muted_foreground)
+                            .child(Icon::new(crate::icons::ClockIcon).xsmall()).child(reset_text)),
+                )
+                .child(div().font_medium().text_color(cx.theme().foreground).child(pct_text)),
+        )
+        .child(Progress::new(("agy-quota-bar", idx * 10 + qidx)).value(pct as f32).color(bar_color))
+}
+
+fn render_agy_account_card(
+    idx: usize, acc: AgyLinkAccount, is_duplicate_email: bool, is_details_open: bool,
+    agy_loading: bool, agy_copy_pending: bool, is_zh: bool, app: Entity<AppState>,
+) -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        let email = acc.email.clone().unwrap_or_else(|| acc.alias.clone());
+        let (is_active, is_disabled, is_cooldown, is_reauth, is_system_home) =
+            (acc.active, acc.disabled, acc.cooldown_until.is_some(), acc.auth_required, acc.system_home);
+        let (is_acc_deleting, is_toggling) = {
+            let keys = &app.read(cx).settings_deleting_keys;
+            (keys.contains(&format!("agy:{}", acc.id)), keys.contains(&format!("agy:toggle:{}", acc.id)))
+        };
+
+        let tier_tag = {
+            let lower = acc.tier.to_lowercase();
+            if lower.contains("pro") || lower.contains("ultra") {
+                color_tag(ColorName::Purple, if acc.tier.is_empty() { "Pro" } else { acc.tier.as_str() }.to_string())
+            } else {
+                let lbl = if acc.tier.is_empty() || acc.tier.eq_ignore_ascii_case("free") || acc.tier.eq_ignore_ascii_case("standard") {
+                    if is_zh { "免费" } else { "Free" }
+                } else { acc.tier.as_str() };
+                color_tag(ColorName::Gray, lbl.to_string())
+            }
+        };
+
+        let mut quota_bars: Vec<(&'static str, &'static str, Option<i32>, Option<String>)> = vec![
+            ("Gemini", "5H", acc.five_hour_pct, acc.five_hour_reset.clone()),
+            ("Gemini", "7D", acc.weekly_pct, acc.weekly_reset.clone()),
+        ];
+        if acc.argon_pct.is_some() || acc.argon_reset.is_some() {
+            quota_bars.push(("Argon", "7D", acc.argon_pct, acc.argon_reset.clone()));
+        }
+
+        let (plan_label, next_plan) = match acc.plan_tier_override.as_deref().unwrap_or("auto").to_ascii_lowercase().as_str() {
+            "pro" => ("Plan: PRO", "ultra"),
+            "ultra" => ("Plan: ULTRA", "free"),
+            "free" => ("Plan: FREE", "enterprise"),
+            "enterprise" => ("Plan: ENT", "auto"),
+            _ => ("Plan: Auto", "pro"),
+        };
+
+        let (app_use, app_plan, app_det, app_tog, app_rm) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
+        let (id_use, id_plan, id_det, id_tog, id_rm) = (acc.id.clone(), acc.id.clone(), acc.id.clone(), acc.id.clone(), acc.id.clone());
+
+        let details_btn = Button::new(("settings-agy-details", idx)).small().disabled(is_acc_deleting).label("Models")
+            .on_click(move |_, _, cx| {
+                let id = id_det.clone();
+                app_det.update(cx, |s, cx| {
+                    s.agy_link_details_account_id = (s.agy_link_details_account_id.as_deref() != Some(id.as_str())).then_some(id);
+                    cx.notify();
+                });
+            });
+
+        v_flex()
+            .w_full().gap_2().px_3().py_2p5().rounded_md().border_1()
+            .border_color(if is_active { cx.theme().primary } else { cx.theme().border }).bg(cx.theme().background)
+            .child(
+                h_flex().w_full().justify_between().items_center().gap_3()
+                    .child(
+                        h_flex().flex_1().min_w_0().items_center().gap_1p5().flex_wrap()
+                            .child(div().text_sm().font_medium().text_color(cx.theme().foreground).child(email))
+                            .child(tier_tag)
+                            .when(is_active, |el| el.child(color_tag(ColorName::Green, if is_zh { "激活" } else { "Active" })))
+                            .when(is_disabled, |el| el.child(color_tag(ColorName::Orange, if is_zh { "停用" } else { "Disabled" })))
+                            .when(!is_disabled && is_cooldown, |el| el.child(color_tag(ColorName::Amber, if is_zh { "冷却中" } else { "Cooldown" })))
+                            .when(is_reauth, |el| el.child(color_tag(ColorName::Red, if is_zh { "被封禁" } else { "Banned" })))
+                            .when(is_duplicate_email, |el| el.child(color_tag(ColorName::Yellow, if is_zh { "重复登录" } else { "Duplicate Login" }))),
+                    )
+                    .when(is_acc_deleting, |el| el.child(deleting_badge(cx)))
+                    .child(
+                        h_flex().items_center().gap_1p5().flex_shrink_0()
+                            .when(is_reauth || (is_system_home && is_duplicate_email), |el| {
+                                let (app_re, app_rc, id_rc) = (app.clone(), app.clone(), acc.id.clone());
+                                let relogin_cmd = if is_system_home { "/agy primary".to_string() } else { format!("/agy reauth {}", acc.id) };
+                                el.child(
+                                    Button::new(("settings-agy-reauth-primary", idx)).outline().small().disabled(is_acc_deleting)
+                                        .label("Re-login").tooltip("Re-authenticate this account (Google OAuth)")
+                                        .on_click(move |_, _, cx| { let cmd = relogin_cmd.clone(); app_re.update(cx, |s, cx| s.send_agy_command(cmd, cx)); }),
+                                )
+                                .child(
+                                    Button::new(("settings-agy-reauth-copy", idx)).outline().small()
+                                        .disabled(is_acc_deleting || agy_copy_pending).loading(agy_copy_pending)
+                                        .icon(IconName::Copy).tooltip("Copy Re-login Link (open in another browser)")
+                                        .on_click(move |_, _, cx| { let id = id_rc.clone(); app_rc.update(cx, |s, cx| s.copy_agy_relogin_url(&id, is_system_home, cx)); }),
+                                )
+                            })
+                            .when(!is_active && !is_disabled, |el| {
+                                el.child(
+                                    Button::new(("settings-agy-use", idx)).outline().small().disabled(is_acc_deleting).label("Use")
+                                        .on_click(move |_, _, cx| { let cmd = format!("/agy switch {id_use}"); app_use.update(cx, |s, cx| s.send_agy_command(cmd, cx)); }),
+                                )
+                            })
+                            .child(
+                                Button::new(("settings-agy-plan", idx)).outline().small().disabled(is_acc_deleting)
+                                    .label(plan_label).tooltip("Click to cycle plan tier override (Auto → Pro → Ultra → Free → Enterprise)")
+                                    .on_click(move |_, _, cx| { let cmd = format!("/agy plan {id_plan} {next_plan}"); app_plan.update(cx, |s, cx| s.send_agy_command(cmd, cx)); }),
+                            )
+                            .child(if is_details_open { details_btn.primary() } else { details_btn.outline() })
+                            .child(async_toggle_switch(
+                                ("settings-agy-sw", idx), !is_disabled, is_toggling, is_acc_deleting || agy_loading,
+                                move |checked, _, cx| {
+                                    let id = id_tog.clone();
+                                    let cmd = format!("/agy {} {id}", if *checked { "enable" } else { "disable" });
+                                    app_tog.update(cx, |s, cx| { s.settings_deleting_keys.insert(format!("agy:toggle:{id}")); s.send_agy_command(cmd, cx); });
+                                },
+                            ))
+                            .when(!is_system_home, |el| {
+                                el.child(
+                                    Button::new(("settings-agy-remove", idx)).ghost().small().h(px(28.)).w(px(28.))
+                                        .disabled(is_acc_deleting).icon(Icon::new(crate::icons::TrashIcon)).text_color(cx.theme().danger)
+                                        .on_click(move |_, _, cx| {
+                                            let id = id_rm.clone();
+                                            app_rm.update(cx, |s, cx| { s.settings_deleting_keys.insert(format!("agy:{id}")); s.send_agy_command(format!("/agy remove {id}"), cx); });
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                v_flex().w_full().gap_2().pt_1().children(
+                    quota_bars.into_iter().enumerate().map(|(qidx, (s, w, p, r))| render_agy_quota_bar(idx, qidx, s, w, p, r, cx)),
+                ),
+            )
+    })
 }
 
 pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, cx: &App) -> SettingPage {
     let is_zh = locale == AppLocale::ZhCn;
     let (agy_state, agy_loading, agy_copy_pending, agy_auth_copied, details_id) = {
         let s = app_state.read(cx);
-        (
-            s.agy_link_state.clone(),
-            s.agy_link_loading,
-            s.agy_link_copy_auth_url_pending,
-            s.agy_link_auth_copied,
-            s.agy_link_details_account_id.clone(),
-        )
+        (s.agy_link_state.clone(), s.agy_link_loading, s.agy_link_copy_auth_url_pending, s.agy_link_auth_copied, s.agy_link_details_account_id.clone())
     };
 
-    let app_add = app_state.clone();
-    let app_copy_auth = app_state.clone();
-    let app_refresh = app_state.clone();
-    let app_clear_cd = app_state.clone();
-
-    // 1. Account Pool & Quotas
+    let app_actions = app_state.clone();
     let mut pool_group = SettingGroup::new()
         .title("Account Pool & Quotas")
-        .item(
-            SettingItem::new(
-                "Account Actions",
-                SettingField::render(move |_, _, _| {
-                    let app_add = app_add.clone();
-                    let app_copy_auth = app_copy_auth.clone();
-                    let app_refresh = app_refresh.clone();
-                    let app_clear_cd = app_clear_cd.clone();
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .gap_2()
-                        .flex_wrap()
-                        .items_center()
-                        .child(
-                            Button::new("settings-agy-add-oauth")
-                                .primary()
-                                .small()
-                                .icon(IconName::Plus)
-                                .label("Add Account")
-                                .on_click(move |_, _, cx| {
-                                    app_add.update(cx, |s, cx| {
-                                        s.send_agy_command("/agy add".to_string(), cx);
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("settings-agy-copy-auth-url")
-                                .outline()
-                                .small()
-                                .icon(if agy_auth_copied {
-                                    IconName::Check
-                                } else {
-                                    IconName::Copy
-                                })
-                                .loading(agy_copy_pending)
-                                .disabled(agy_copy_pending)
-                                .label(if agy_auth_copied {
-                                    "Copied Link"
-                                } else {
-                                    "Copy Login Link"
-                                })
-                                .tooltip("Copy Google OAuth login URL to open in another browser")
-                                .on_click(move |_, _, cx| {
-                                    app_copy_auth.update(cx, |s, cx| {
-                                        s.copy_agy_auth_url(cx);
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("settings-agy-refresh")
-                                .outline()
-                                .small()
-                                .icon(IconName::RefreshCw)
-                                .loading(agy_loading)
-                                .disabled(agy_loading)
-                                .label("Refresh")
-                                .on_click(move |_, _, cx| {
-                                    app_refresh.update(cx, |s, cx| {
-                                        s.send_agy_command("/agy refresh".to_string(), cx);
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("settings-agy-clear-cd")
-                                .outline()
-                                .small()
-                                .label("Clear Cooldowns")
-                                .on_click(move |_, _, cx| {
-                                    app_clear_cd.update(cx, |s, cx| {
-                                        s.send_agy_command("/agy clear-cooldown".to_string(), cx);
-                                    });
-                                }),
-                        )
-                }),
-            ),
-        );
+        .item(SettingItem::new(
+            "Account Actions",
+            SettingField::render(move |_, _, _| {
+                let (a1, a2, a3, a4) = (app_actions.clone(), app_actions.clone(), app_actions.clone(), app_actions.clone());
+                h_flex().w_full().justify_end().gap_2().flex_wrap().items_center()
+                    .child(
+                        Button::new("settings-agy-add-oauth").primary().small().icon(IconName::Plus).label("Add Account")
+                            .on_click(move |_, _, cx| a1.update(cx, |s, cx| s.send_agy_command("/agy add".to_string(), cx))),
+                    )
+                    .child(
+                        Button::new("settings-agy-copy-auth-url").outline().small()
+                            .icon(if agy_auth_copied { IconName::Check } else { IconName::Copy })
+                            .loading(agy_copy_pending).disabled(agy_copy_pending)
+                            .label(if agy_auth_copied { "Copied Link" } else { "Copy Login Link" })
+                            .tooltip("Copy Google OAuth login URL to open in another browser")
+                            .on_click(move |_, _, cx| a2.update(cx, |s, cx| s.copy_agy_auth_url(cx))),
+                    )
+                    .child(
+                        Button::new("settings-agy-refresh").outline().small().icon(IconName::RefreshCw)
+                            .loading(agy_loading).disabled(agy_loading).label("Refresh")
+                            .on_click(move |_, _, cx| a3.update(cx, |s, cx| s.send_agy_command("/agy refresh".to_string(), cx))),
+                    )
+                    .child(
+                        Button::new("settings-agy-clear-cd").outline().small().label("Clear Cooldowns")
+                            .on_click(move |_, _, cx| a4.update(cx, |s, cx| s.send_agy_command("/agy clear-cooldown".to_string(), cx))),
+                    )
+            }),
+        ));
 
     if let Some(ref st) = agy_state {
         if let Some(ref reason) = st.dormant_reason {
             pool_group = pool_group.item(
                 SettingItem::new(
                     if is_zh { "扩展已休眠" } else { "Extension Dormant" },
-                    SettingField::render(move |_, _, _| Tag::color(ColorName::Red).small().child(if is_zh { "被封禁/休眠" } else { "Dormant" })),
-                )
-                .description(reason.clone()),
+                    SettingField::render(move |_, _, _| color_tag(ColorName::Red, if is_zh { "被封禁/休眠" } else { "Dormant" })),
+                ).description(reason.clone()),
             );
         }
 
@@ -891,412 +603,19 @@ pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, 
             pool_group = pool_group.item(
                 SettingItem::new(
                     if is_zh { "暂无账号" } else { "No Accounts" },
-                    SettingField::render(move |_, _, _| Tag::color(ColorName::Gray).small().child(if is_zh { "空" } else { "Empty" })),
-                )
-                .description(if is_zh { "点击上方「添加账号」通过 Google 账号登录。" } else { "Click 'Add Account' above to sign in with a Google account." }),
+                    SettingField::render(move |_, _, _| color_tag(ColorName::Gray, if is_zh { "空" } else { "Empty" })),
+                ).description(if is_zh { "点击上方「添加账号」通过 Google 账号登录。" } else { "Click 'Add Account' above to sign in with a Google account." }),
             );
         } else {
             for (idx, acc) in st.accounts.iter().enumerate() {
-                let email = acc.email.clone().unwrap_or_else(|| acc.alias.clone());
-                let tier_label = acc.tier.clone();
-                let mut quota_bars: Vec<(&'static str, &'static str, Option<i32>, Option<String>)> = vec![
-                    ("Gemini", "5H", acc.five_hour_pct, acc.five_hour_reset.clone()),
-                    ("Gemini", "7D", acc.weekly_pct, acc.weekly_reset.clone()),
-                ];
-                if acc.argon_pct.is_some() || acc.argon_reset.is_some() {
-                    quota_bars.push(("Argon", "7D", acc.argon_pct, acc.argon_reset.clone()));
-                }
-
-                let is_active = acc.active;
-                let is_disabled = acc.disabled;
-                let is_cooldown = acc.cooldown_until.is_some();
-                let is_reauth = acc.auth_required;
-                let is_system_home = acc.system_home;
-                let is_duplicate_email = acc
-                    .email
-                    .as_deref()
-                    .map(|e| {
-                        let norm = e.trim().to_lowercase();
-                        !norm.is_empty()
-                            && st
-                                .accounts
-                                .iter()
-                                .filter(|other| {
-                                    other
-                                        .email
-                                        .as_deref()
-                                        .map(|oe| oe.trim().to_lowercase() == norm)
-                                        .unwrap_or(false)
-                                })
-                                .count()
-                                > 1
-                    })
-                    .unwrap_or(false);
+                let is_dup = acc.email.as_deref().map(|e| {
+                    let norm = e.trim().to_lowercase();
+                    !norm.is_empty() && st.accounts.iter().filter(|o| o.email.as_deref().map(|oe| oe.trim().to_lowercase() == norm).unwrap_or(false)).count() > 1
+                }).unwrap_or(false);
                 let is_details_open = details_id.as_deref() == Some(acc.id.as_str());
-
-                let acc_id_use = acc.id.clone();
-                let acc_id_reauth = acc.id.clone();
-                let acc_id_reauth_copy = acc.id.clone();
-                let acc_id_plan = acc.id.clone();
-                let acc_plan_override = acc.plan_tier_override.clone();
-                let acc_id_toggle = acc.id.clone();
-                let acc_id_det = acc.id.clone();
-                let acc_id_rm = acc.id.clone();
-                let app_use = app_state.clone();
-                let app_reauth = app_state.clone();
-                let app_reauth_copy = app_state.clone();
-                let app_plan = app_state.clone();
-                let app_toggle = app_state.clone();
-                let app_det = app_state.clone();
-                let app_rm = app_state.clone();
-                let is_acc_deleting = app_state
-                    .read(cx)
-                    .settings_deleting_keys
-                    .contains(&format!("agy:{}", acc.id));
-
-                pool_group = pool_group.item(
-                    SettingItem::render(move |_, _, cx| {
-                        let email = email.clone();
-                        let tier_label = tier_label.clone();
-                        let quota_bars = quota_bars.clone();
-                        let acc_id_use = acc_id_use.clone();
-                        let acc_id_reauth = acc_id_reauth.clone();
-                        let acc_id_reauth_copy = acc_id_reauth_copy.clone();
-                        let acc_id_plan = acc_id_plan.clone();
-                        let acc_plan_override = acc_plan_override.clone();
-                        let acc_id_toggle = acc_id_toggle.clone();
-                        let acc_id_det = acc_id_det.clone();
-                        let acc_id_rm = acc_id_rm.clone();
-                        let app_use = app_use.clone();
-                        let app_reauth = app_reauth.clone();
-                        let app_reauth_copy = app_reauth_copy.clone();
-                        let app_plan = app_plan.clone();
-                        let app_toggle = app_toggle.clone();
-                        let app_det = app_det.clone();
-                        let app_rm = app_rm.clone();
-
-                        v_flex()
-                            .w_full()
-                            .gap_2()
-                            .px_3()
-                            .py_2p5()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(if is_active {
-                                cx.theme().primary
-                            } else {
-                                cx.theme().border
-                            })
-                            .bg(cx.theme().background)
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .flex_wrap()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_medium()
-                                                    .text_color(cx.theme().foreground)
-                                                    .child(email),
-                                            )
-                                            .child({
-                                                let is_pro = {
-                                                    let lower = tier_label.to_lowercase();
-                                                    lower.contains("pro") || lower.contains("ultra")
-                                                };
-                                                if is_pro {
-                                                    let label = if tier_label.is_empty() { "Pro" } else { tier_label.as_str() };
-                                                    Tag::color(ColorName::Purple).small().child(SharedString::from(label.to_string()))
-                                                } else {
-                                                    let label = if tier_label.is_empty()
-                                                        || tier_label.eq_ignore_ascii_case("free")
-                                                        || tier_label.eq_ignore_ascii_case("standard")
-                                                    {
-                                                        if is_zh { "免费" } else { "Free" }
-                                                    } else {
-                                                        tier_label.as_str()
-                                                    };
-                                                    Tag::color(ColorName::Gray).small().child(SharedString::from(label.to_string()))
-                                                }
-                                            })
-                                            .when(is_active, |el| {
-                                                el.child(Tag::color(ColorName::Green).small().child(if is_zh { "激活" } else { "Active" }))
-                                            })
-                                            .when(is_disabled, |el| {
-                                                el.child(Tag::color(ColorName::Orange).small().child(if is_zh { "停用" } else { "Disabled" }))
-                                            })
-                                            .when(!is_disabled && is_cooldown, |el| {
-                                                el.child(Tag::color(ColorName::Amber).small().child(if is_zh { "冷却中" } else { "Cooldown" }))
-                                            })
-                                            .when(is_reauth, |el| {
-                                                el.child(Tag::color(ColorName::Red).small().child(if is_zh { "被封禁" } else { "Banned" }))
-                                            })
-                                            .when(is_duplicate_email, |el| {
-                                                el.child(Tag::color(ColorName::Yellow).small().child(if is_zh { "重复登录" } else { "Duplicate Login" }))
-                                            }),
-                                    )
-                                    .when(is_acc_deleting, |el| {
-                                        el.child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .px_2()
-                                                .child(
-                                                    Spinner::new()
-                                                        .xsmall()
-                                                        .icon(Icon::new(crate::icons::LoaderCircleIcon)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child("删除中…"),
-                                                ),
-                                        )
-                                    })
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .flex_shrink_0()
-                                            .when(is_reauth || (is_system_home && is_duplicate_email), |el| {
-                                                let relogin_cmd = if is_system_home {
-                                                    "/agy primary".to_string()
-                                                } else {
-                                                    format!("/agy reauth {}", acc_id_reauth)
-                                                };
-                                                el.child(
-                                                    Button::new(("settings-agy-reauth-primary", idx))
-                                                        .outline()
-                                                        .small()
-                                                        .disabled(is_acc_deleting)
-                                                        .label("Re-login")
-                                                        .tooltip("Re-authenticate this account (Google OAuth)")
-                                                        .on_click(move |_, _, cx| {
-                                                            let cmd = relogin_cmd.clone();
-                                                            app_reauth.update(cx, |s, cx| {
-                                                                s.send_agy_command(cmd, cx);
-                                                            });
-                                                        }),
-                                                )
-                                                .child(
-                                                    Button::new(("settings-agy-reauth-copy", idx))
-                                                        .outline()
-                                                        .small()
-                                                        .disabled(is_acc_deleting || agy_copy_pending)
-                                                        .loading(agy_copy_pending)
-                                                        .icon(IconName::Copy)
-                                                        .tooltip("Copy Re-login Link (open in another browser)")
-                                                        .on_click(move |_, _, cx| {
-                                                            let id = acc_id_reauth_copy.clone();
-                                                            app_reauth_copy.update(cx, |s, cx| {
-                                                                s.copy_agy_relogin_url(&id, is_system_home, cx);
-                                                            });
-                                                        }),
-                                                )
-                                            })
-                                            .when(!is_active && !is_disabled, |el| {
-                                                el.child(
-                                                    Button::new(("settings-agy-use", idx))
-                                                        .outline()
-                                                        .small()
-                                                        .disabled(is_acc_deleting)
-                                                        .label("Use")
-                                                        .on_click(move |_, _, cx| {
-                                                            let id = acc_id_use.clone();
-                                                            app_use.update(cx, |s, cx| {
-                                                                s.send_agy_command(format!("/agy switch {id}"), cx);
-                                                            });
-                                                        }),
-                                                )
-                                            })
-                                            .child({
-                                                let cur_plan = acc_plan_override
-                                                    .as_deref()
-                                                    .unwrap_or("auto")
-                                                    .to_ascii_lowercase();
-                                                let (plan_label, next_plan) = match cur_plan.as_str() {
-                                                    "pro" => ("Plan: PRO", "ultra"),
-                                                    "ultra" => ("Plan: ULTRA", "free"),
-                                                    "free" => ("Plan: FREE", "enterprise"),
-                                                    "enterprise" => ("Plan: ENT", "auto"),
-                                                    _ => ("Plan: Auto", "pro"),
-                                                };
-                                                Button::new(("settings-agy-plan", idx))
-                                                    .outline()
-                                                    .small()
-                                                    .disabled(is_acc_deleting)
-                                                    .label(plan_label)
-                                                    .tooltip("Click to cycle plan tier override (Auto → Pro → Ultra → Free → Enterprise)")
-                                                    .on_click(move |_, _, cx| {
-                                                        let id = acc_id_plan.clone();
-                                                        let next = next_plan.to_string();
-                                                        app_plan.update(cx, |s, cx| {
-                                                            s.send_agy_command(format!("/agy plan {id} {next}"), cx);
-                                                        });
-                                                    })
-                                            })
-                                            .child({
-                                                let btn = Button::new(("settings-agy-details", idx))
-                                                    .small()
-                                                    .disabled(is_acc_deleting)
-                                                    .label("Models")
-                                                    .on_click(move |_, _, cx| {
-                                                        let id = acc_id_det.clone();
-                                                        app_det.update(cx, |s, cx| {
-                                                            if s.agy_link_details_account_id.as_deref() == Some(id.as_str()) {
-                                                                s.agy_link_details_account_id = None;
-                                                            } else {
-                                                                s.agy_link_details_account_id = Some(id);
-                                                            }
-                                                            cx.notify();
-                                                        });
-                                                    });
-                                                if is_details_open { btn.primary() } else { btn.outline() }
-                                            })
-                                            .child({
-                                                let is_toggling = app_toggle
-                                                    .read(cx)
-                                                    .settings_deleting_keys
-                                                    .contains(&format!("agy:toggle:{acc_id_toggle}"));
-                                                let is_busy_sw = is_acc_deleting || is_toggling || agy_loading;
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .when(is_toggling, |el| {
-                                                        el.child(
-                                                            Spinner::new()
-                                                                .xsmall()
-                                                                .icon(Icon::new(crate::icons::LoaderCircleIcon)),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        Switch::new(("settings-agy-sw", idx))
-                                                            .checked(!is_disabled)
-                                                            .disabled(is_busy_sw)
-                                                            .on_click(move |checked, _, cx| {
-                                                                let id = acc_id_toggle.clone();
-                                                                let tog_key = format!("agy:toggle:{id}");
-                                                                let cmd = if *checked {
-                                                                    format!("/agy enable {id}")
-                                                                } else {
-                                                                    format!("/agy disable {id}")
-                                                                };
-                                                                app_toggle.update(cx, |s, cx| {
-                                                                    s.settings_deleting_keys.insert(tog_key);
-                                                                    s.send_agy_command(cmd, cx);
-                                                                });
-                                                            }),
-                                                    )
-                                            })
-                                            .when(!is_system_home, |el| {
-                                                el.child(
-                                                    Button::new(("settings-agy-remove", idx))
-                                                        .ghost()
-                                                        .small()
-                                                        .h(px(28.))
-                                                        .w(px(28.))
-                                                        .disabled(is_acc_deleting)
-                                                        .icon(Icon::new(crate::icons::TrashIcon))
-                                                        .text_color(cx.theme().danger)
-                                                        .on_click(move |_, _, cx| {
-                                                            let id = acc_id_rm.clone();
-                                                            let del_key = format!("agy:{id}");
-                                                            app_rm.update(cx, |s, cx| {
-                                                                s.settings_deleting_keys.insert(del_key);
-                                                                s.send_agy_command(format!("/agy remove {id}"), cx);
-                                                            });
-                                                        }),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .pt_1()
-                                    .children(quota_bars.into_iter().enumerate().map(
-                                        |(qidx, (series, window_label, pct_opt, reset_opt))| {
-                                            let pct = pct_opt.unwrap_or(0).clamp(0, 100);
-                                            let pct_text = pct_opt
-                                                .map(|p| format!("{p}%"))
-                                                .unwrap_or_else(|| "—".to_string());
-                                            let reset_text = reset_opt
-                                                .as_deref()
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                                .unwrap_or("—")
-                                                .to_string();
-                                            v_flex()
-                                                .w_full()
-                                                .gap_1()
-                                                .child(
-                                                    h_flex()
-                                                        .w_full()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .text_xs()
-                                                        .child(
-                                                            h_flex()
-                                                                .items_center()
-                                                                .gap_2()
-                                                                .child(
-                                                                    div()
-                                                                        .font_medium()
-                                                                        .text_color(cx.theme().foreground)
-                                                                        .child(series),
-                                                                )
-                                                                .child(
-                                                                    Tag::secondary()
-                                                                        .small()
-                                                                        .child(window_label),
-                                                                )
-                                                                .child(
-                                                                    h_flex()
-                                                                        .items_center()
-                                                                        .gap_1()
-                                                                        .text_color(cx.theme().muted_foreground)
-                                                                        .child(
-                                                                            Icon::new(crate::icons::ClockIcon)
-                                                                                .xsmall(),
-                                                                        )
-                                                                        .child(reset_text),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .font_medium()
-                                                                .text_color(cx.theme().foreground)
-                                                                .child(pct_text),
-                                                        ),
-                                                )
-                                                .child({
-                                                    let bar_color = if pct >= 66 {
-                                                        cx.theme().success
-                                                    } else if pct >= 33 {
-                                                        cx.theme().warning
-                                                    } else {
-                                                        cx.theme().danger
-                                                    };
-                                                    Progress::new(("agy-quota-bar", idx * 10 + qidx))
-                                                        .value(pct as f32)
-                                                        .color(bar_color)
-                                                })
-                                        },
-                                    )),
-                            )
-                    }),
-                );
+                pool_group = pool_group.item(render_agy_account_card(
+                    idx, acc.clone(), is_dup, is_details_open, agy_loading, agy_copy_pending, is_zh, app_state.clone(),
+                ));
             }
         }
     } else {
@@ -1304,18 +623,10 @@ pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, 
             SettingItem::new(
                 "Loading Antigravity Pool",
                 SettingField::render(move |_, _, _| {
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(Spinner::new().xsmall().icon(Icon::new(crate::icons::LoaderCircleIcon)))
-                        .child(
-                            div()
-                                .text_xs()
-                                .child(if agy_loading { "Refreshing…" } else { "Connecting…" }),
-                        )
+                    h_flex().gap_2().items_center().child(loading_spinner())
+                        .child(div().text_xs().child(if agy_loading { "Refreshing…" } else { "Connecting…" }))
                 }),
-            )
-            .description("Waiting for pi-agy-link extension to report account pool and quotas…"),
+            ).description("Waiting for pi-agy-link extension to report account pool and quotas…"),
         );
     }
 

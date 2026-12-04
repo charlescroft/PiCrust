@@ -64,8 +64,59 @@ pub enum WorkspacePage {
 pub enum ToastKind {
     Success,
     Info,
+    #[allow(dead_code)]
     Warning,
     Error,
+}
+
+impl ChatMessage {
+    pub(crate) fn simple(id: u64, role: MessageRole, content: String) -> Self {
+        Self {
+            id,
+            entry_id: None,
+            role,
+            model_label: None,
+            timestamp: current_local_hhmm(),
+            thinking: SharedString::default(),
+            process_steps: Vec::new(),
+            process_message_count: 1,
+            thinking_ms: None,
+            thinking_expanded: false,
+            content,
+            tool_calls: Vec::new(),
+            attachments: Vec::new(),
+            is_streaming: false,
+            turn_duration_ms: None,
+            token_summary: None,
+            turn_usage: None,
+            stop_reason: None,
+            error_message: None,
+        }
+    }
+}
+
+impl SubagentRunInfo {
+    fn simple(id: String, kind: &str, label: String, state: String) -> Self {
+        Self {
+            id,
+            kind: kind.to_string(),
+            label,
+            state,
+            started_at: None,
+            ended_at: None,
+            model: None,
+            thinking: None,
+            current_tool: None,
+            turn_count: None,
+            tool_count: None,
+            progress_text: None,
+            session_id: None,
+            source: None,
+            log_path: None,
+            output_tail: Vec::new(),
+            children: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,29 +471,22 @@ impl AppState {
                 .default_value(initial_chat_width)
         });
 
-        let app_cfs = cx.entity().clone();
-        cx.subscribe(&chat_font_slider, move |this, _, ev: &SliderEvent, cx| {
+        cx.subscribe(&chat_font_slider, |this, _, ev: &SliderEvent, cx| {
             if let SliderEvent::Change(val) | SliderEvent::Release(val) = ev {
                 this.set_chat_font_size(val.start(), cx);
             }
         }).detach();
-
-        let app_ufs = cx.entity().clone();
-        cx.subscribe(&ui_font_slider, move |this, _, ev: &SliderEvent, cx| {
+        cx.subscribe(&ui_font_slider, |this, _, ev: &SliderEvent, cx| {
             if let SliderEvent::Change(val) | SliderEvent::Release(val) = ev {
                 this.set_ui_font_size(val.start(), cx);
             }
         }).detach();
-
-        let app_pfs = cx.entity().clone();
-        cx.subscribe(&preview_font_slider, move |this, _, ev: &SliderEvent, cx| {
+        cx.subscribe(&preview_font_slider, |this, _, ev: &SliderEvent, cx| {
             if let SliderEvent::Change(val) | SliderEvent::Release(val) = ev {
                 this.set_preview_font_size(val.start(), cx);
             }
         }).detach();
-
-        let app_cws = cx.entity().clone();
-        cx.subscribe(&chat_width_slider, move |this, _, ev: &SliderEvent, cx| {
+        cx.subscribe(&chat_width_slider, |this, _, ev: &SliderEvent, cx| {
             if let SliderEvent::Change(val) | SliderEvent::Release(val) = ev {
                 this.set_chat_content_width(val.start(), cx);
             }
@@ -816,8 +860,7 @@ impl AppState {
         // Custom providers configured in models.json (including catalog
         // entries pi does not ship, such as SiliconFlow or Ollama) are
         // configured even though they have no auth.json credential.
-        let configured_snapshot = self.configured_providers.clone();
-        for cp in &configured_snapshot {
+        for cp in &self.configured_providers {
             let name = cp.display_name.clone().unwrap_or_else(|| cp.id.clone());
             merge_auth_provider(&mut local_auth, &cp.id, &name, true, true);
         }
@@ -1054,86 +1097,48 @@ impl AppState {
         map
     }
 
-    pub fn switch_git_branch(&mut self, branch: String, cx: &mut Context<Self>) {
+    fn run_git_async(&self, args: Vec<String>, refresh_branch: bool, cx: &mut Context<Self>) {
         let cwd = self.active_cwd.clone();
-        let target = branch.clone();
         let entity = cx.entity().clone();
         cx.spawn(async move |_, cx| {
             let _ = smol::unblock(move || {
-                crate::client::hidden_command("git")
-                    .arg("-C")
-                    .arg(&cwd)
-                    .args(&["checkout", &target])
-                    .output()
-                    .ok()
+                crate::client::hidden_command("git").arg("-C").arg(&cwd).args(&args).output().ok()
             })
             .await;
-            let _ = entity.update(cx, |this, cx| {
-                this.active_branch = resolve_git_branch(&this.active_cwd);
-                cx.notify();
-            });
+            if refresh_branch {
+                let _ = entity.update(cx, |this, cx| {
+                    this.active_branch = resolve_git_branch(&this.active_cwd);
+                    cx.notify();
+                });
+            }
         })
         .detach();
+    }
+
+    pub fn switch_git_branch(&mut self, branch: String, cx: &mut Context<Self>) {
+        self.run_git_async(vec!["checkout".into(), branch.clone()], true, cx);
         self.active_branch = Some(SharedString::from(branch));
         cx.notify();
     }
 
     pub fn git_pull(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
-        let cwd = self.active_cwd.clone();
-        let entity = cx.entity().clone();
-        cx.spawn(async move |_, cx| {
-            let _ = smol::unblock(move || {
-                let mut cmd = crate::client::hidden_command("git");
-                cmd.arg("-C").arg(&cwd).arg("pull");
-                if let Some(b) = branch {
-                    cmd.arg("origin").arg(b);
-                }
-                cmd.output().ok()
-            })
-            .await;
-            let _ = entity.update(cx, |this, cx| {
-                this.active_branch = resolve_git_branch(&this.active_cwd);
-                cx.notify();
-            });
-        })
-        .detach();
+        let mut args = vec!["pull".to_string()];
+        if let Some(b) = branch {
+            args.extend(["origin".to_string(), b]);
+        }
+        self.run_git_async(args, true, cx);
     }
 
     pub fn git_push(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
-        let cwd = self.active_cwd.clone();
-        cx.spawn(async move |_, _| {
-            let _ = smol::unblock(move || {
-                let mut cmd = crate::client::hidden_command("git");
-                cmd.arg("-C").arg(&cwd).arg("push");
-                if let Some(b) = branch {
-                    cmd.arg("origin").arg(b);
-                }
-                cmd.output().ok()
-            })
-            .await;
-        })
-        .detach();
+        let mut args = vec!["push".to_string()];
+        if let Some(b) = branch {
+            args.extend(["origin".to_string(), b]);
+        }
+        self.run_git_async(args, false, cx);
     }
 
     pub fn delete_git_branch(&mut self, branch: String, cx: &mut Context<Self>) {
-        let cwd = self.active_cwd.clone();
-        let entity = cx.entity().clone();
-        cx.spawn(async move |_, cx| {
-            let _ = smol::unblock(move || {
-                crate::client::hidden_command("git")
-                    .arg("-C")
-                    .arg(&cwd)
-                    .args(&["branch", "-D", &branch])
-                    .output()
-                    .ok()
-            })
-            .await;
-            let _ = entity.update(cx, |this, cx| {
-                this.active_branch = resolve_git_branch(&this.active_cwd);
-                cx.notify();
-            });
-        })
-        .detach();
+        self.run_git_async(vec!["branch".into(), "-D".into(), branch], true, cx);
     }
 
     pub fn sync_archived_flags(&mut self) {
@@ -1530,12 +1535,6 @@ impl AppState {
 
     pub fn mark_tasks_read(&mut self, cx: &mut Context<Self>) {
         self.has_unread_completed_tasks = false;
-        cx.notify();
-    }
-
-    pub fn set_dark_mode(&mut self, dark: bool, cx: &mut Context<Self>) {
-        self.dark_mode = dark;
-        self.persist_and_apply_appearance(cx);
         cx.notify();
     }
 
@@ -1983,21 +1982,15 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn fork_session_from_entry(
-        &mut self,
-        id: String,
-        entry_id: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn fork_session_impl(&mut self, id: String, entry_id: Option<String>, cx: &mut Context<Self>) {
         if self.forking_entry_id.is_some() {
             return;
         }
+        let marker = entry_id.clone().unwrap_or_else(|| "__session__".to_string());
+        self.forking_entry_id = Some(marker);
+        cx.notify();
         if !self.sidecar_connected {
-            self.forking_entry_id = Some(entry_id.clone());
-            cx.notify();
-            if let Ok((new_id, _path)) =
-                crate::client::local_store::fork_session_local(&id, Some(&entry_id))
-            {
+            if let Ok((new_id, _)) = crate::client::local_store::fork_session_local(&id, entry_id.as_deref()) {
                 let scanned = scan_local_sessions(&pi_sessions_root());
                 if !scanned.is_empty() {
                     self.sessions = scanned;
@@ -2011,33 +2004,36 @@ impl AppState {
             cx.notify();
             return;
         }
-        self.forking_entry_id = Some(entry_id.clone());
-        cx.notify();
         let client = self.client.clone();
         let entity = cx.entity().clone();
         cx.spawn(async move |_, cx| {
-            let res = client.fork_session(&id, &entry_id).await;
+            let res = client.fork_session(&id, entry_id.as_deref().unwrap_or("")).await;
             let _ = entity.update(cx, |this, cx| {
                 this.forking_entry_id = None;
-                if let Ok(val) = res {
-                    this.refresh_from_sidecar(cx);
-                    if let Some(new_id) = val
-                        .get("session")
-                        .and_then(|s| s.get("id"))
-                        .or_else(|| val.get("sessionId"))
-                        .and_then(Value::as_str)
-                    {
-                        this.select_session(new_id.to_string(), cx);
-                        let msg = crate::i18n::tr(this.locale, "toast.sessionForked");
-                        this.show_success_toast(msg, cx);
+                match res {
+                    Ok(val) => {
+                        this.refresh_from_sidecar(cx);
+                        if let Some(new_id) = val
+                            .get("session")
+                            .and_then(|s| s.get("id"))
+                            .or_else(|| val.get("sessionId"))
+                            .and_then(Value::as_str)
+                        {
+                            this.select_session(new_id.to_string(), cx);
+                            let msg = crate::i18n::tr(this.locale, "toast.sessionForked");
+                            this.show_success_toast(msg, cx);
+                        }
                     }
-                } else if let Err(err) = res {
-                    this.show_error_toast(err.to_string(), cx);
+                    Err(err) => this.show_error_toast(err.to_string(), cx),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub fn fork_session_from_entry(&mut self, id: String, entry_id: String, cx: &mut Context<Self>) {
+        self.fork_session_impl(id, Some(entry_id), cx);
     }
 
     pub fn active_subagent_runs(&self) -> Vec<SubagentRunInfo> {
@@ -2217,25 +2213,10 @@ impl AppState {
             }
             run.current_tool = None;
         } else {
-            self.tool_subagent_runs.push(SubagentRunInfo {
-                id: tool_call_id.to_string(),
-                kind: "subagent".to_string(),
-                label: profile,
-                state: normalized_state,
-                started_at: None,
-                ended_at: None,
-                model: None,
-                thinking: None,
-                current_tool: None,
-                turn_count: None,
-                tool_count: None,
-                progress_text: desc,
-                session_id: sid,
-                source: None,
-                log_path: None,
-                output_tail: Vec::new(),
-                children: Vec::new(),
-            });
+            let mut run = SubagentRunInfo::simple(tool_call_id.to_string(), "subagent", profile, normalized_state);
+            run.progress_text = desc;
+            run.session_id = sid;
+            self.tool_subagent_runs.push(run);
         }
     }
 
@@ -2312,25 +2293,11 @@ impl AppState {
                     .iter()
                     .find(|(k, _)| k.as_ref() == "model")
                     .map(|(_, v)| v.to_string());
-                self.tool_subagent_runs.push(SubagentRunInfo {
-                    id: tc.id.to_string(),
-                    kind: "subagent".to_string(),
-                    label,
-                    state: state.to_string(),
-                    started_at: None,
-                    ended_at: None,
-                    model,
-                    thinking: None,
-                    current_tool: None,
-                    turn_count: None,
-                    tool_count: None,
-                    progress_text: desc,
-                    session_id: sid,
-                    source: None,
-                    log_path: None,
-                    output_tail: Vec::new(),
-                    children: Vec::new(),
-                });
+                let mut run = SubagentRunInfo::simple(tc.id.to_string(), "subagent", label, state.to_string());
+                run.model = model;
+                run.progress_text = desc;
+                run.session_id = sid;
+                self.tool_subagent_runs.push(run);
             }
         }
     }
@@ -3374,47 +3341,79 @@ impl AppState {
         self.pending_async_ops.contains(key)
     }
 
-    /// Enables or disables every model of a provider in the enabled-model list.
-    pub fn set_provider_enabled(&mut self, provider_id: String, enabled: bool, cx: &mut Context<Self>) {
-        let op_key = format!("provider:enable:{provider_id}");
+    fn clone_models_config(&self) -> Value {
+        if self.configured_providers_raw.is_object() {
+            self.configured_providers_raw.clone()
+        } else {
+            json!({ "providers": {} })
+        }
+    }
+
+    fn configured_model_to_obj(
+        base: Option<serde_json::Map<String, Value>>,
+        model: ConfiguredModelInfo,
+    ) -> serde_json::Map<String, Value> {
+        let mut obj = base.unwrap_or_default();
+        obj.insert("id".to_string(), json!(model.id));
+        if let Some(name) = model.name.filter(|s| !s.trim().is_empty()) {
+            obj.insert("name".to_string(), json!(name));
+        } else {
+            obj.remove("name");
+        }
+        for (key, opt) in [
+            ("contextWindow", model.context_window),
+            ("maxInput", model.max_input_tokens),
+            ("maxTokens", model.max_tokens),
+        ] {
+            if let Some(v) = opt {
+                obj.insert(key.to_string(), json!(v));
+            } else {
+                obj.remove(key);
+            }
+        }
+        if !model.input.is_empty() {
+            obj.insert("input".to_string(), json!(model.input));
+        }
+        obj.insert("reasoning".to_string(), json!(model.reasoning));
+        obj
+    }
+
+    fn save_models_config_and_refresh(&mut self, config: Value, cx: &mut Context<Self>) {
+        let _ = crate::client::local_store::save_models_config_local(&config);
+        self.apply_models_config_response(&crate::client::local_store::read_models_config_local());
+        if self.sidecar_connected {
+            let client = self.client.clone();
+            let entity = cx.entity().clone();
+            cx.spawn(async move |_, cx| {
+                let _ = client.put_models_config(config).await;
+                let _ = entity.update(cx, |s, cx| s.refresh_from_sidecar(cx));
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn mutate_enabled_models(
+        &mut self,
+        op_key: String,
+        enabled: bool,
+        local_refs: Vec<String>,
+        sidecar_payload: Value,
+        apply_local: impl FnOnce(&mut Self),
+        on_success_cleanup: impl FnOnce(&mut Self) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if !self.begin_async_op(op_key.clone(), cx) {
             return;
         }
         if !self.sidecar_connected {
-            let refs: Vec<String> = self
-                .enabled_models_overview
-                .providers
-                .iter()
-                .filter(|p| p.id == provider_id)
-                .flat_map(|p| p.models.iter().map(|m| m.model_ref.clone()))
-                .chain(
-                    self.configured_providers
-                        .iter()
-                        .filter(|p| p.id == provider_id)
-                        .flat_map(|p| p.models.iter().map(|m| format!("{}/{}", p.id, m.id))),
-                )
-                .collect();
             let _ = crate::client::local_store::update_enabled_models_local(&json!({
                 "action": "set",
-                "models": refs,
+                "models": local_refs,
                 "enabled": enabled,
             }));
-            for prov in &mut self.enabled_models_overview.providers {
-                if prov.id == provider_id {
-                    for m in &mut prov.models {
-                        m.enabled = enabled;
-                    }
-                    prov.enabled_count = if enabled { prov.models.len() } else { 0 };
-                }
-            }
-            for m in &mut self.models {
-                if m.provider == provider_id {
-                    m.enabled = Some(enabled);
-                }
-            }
-            if enabled {
-                self.deleted_model_refs.retain(|(p, _)| p != &provider_id);
-            }
+            apply_local(self);
+            on_success_cleanup(self);
             self.ensure_selected_model_visible(cx);
             self.end_async_op(&op_key, cx);
             let msg = crate::i18n::tr(self.locale, "toast.modelUpdated");
@@ -3422,24 +3421,14 @@ impl AppState {
             return;
         }
         let client = self.client.clone();
-        let cwd = self.active_cwd.to_string_lossy().into_owned();
         let entity = cx.entity().clone();
         cx.spawn(async move |_, cx| {
-            let res = client
-                .set_enabled_model(json!({
-                    "op": "provider",
-                    "provider": provider_id,
-                    "enabled": enabled,
-                    "cwd": cwd,
-                }))
-                .await;
+            let res = client.set_enabled_model(sidecar_payload).await;
             let _ = entity.update(cx, |s, cx| {
                 s.end_async_op(&op_key, cx);
                 match res {
                     Ok(res) => {
-                        if enabled {
-                            s.deleted_model_refs.retain(|(p, _)| p != &provider_id);
-                        }
+                        on_success_cleanup(s);
                         s.apply_enabled_models_response(&res);
                         s.ensure_selected_model_visible(cx);
                         s.refresh_from_sidecar(cx);
@@ -3453,79 +3442,87 @@ impl AppState {
         .detach();
     }
 
-    /// Enables or disables one model reference (`provider/model`) in the enabled-model list.
-    pub fn set_model_enabled(
-        &mut self,
-        model_ref: String,
-        enabled: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let op_key = format!("model:enable:{model_ref}");
-        if !self.begin_async_op(op_key.clone(), cx) {
-            return;
-        }
-        if !self.sidecar_connected {
-            let _ = crate::client::local_store::update_enabled_models_local(&json!({
-                "action": "set",
-                "models": [model_ref],
-                "enabled": enabled,
-            }));
-            for prov in &mut self.enabled_models_overview.providers {
-                for m in &mut prov.models {
-                    if m.model_ref == model_ref || format!("{}/{}", prov.id, m.id) == model_ref {
-                        m.enabled = enabled;
-                    }
-                }
-                prov.enabled_count = prov.models.iter().filter(|m| m.enabled).count();
-            }
-            for m in &mut self.models {
-                if format!("{}/{}", m.provider, m.id) == model_ref {
-                    m.enabled = Some(enabled);
-                }
-            }
-            if enabled {
-                if let Some((p, id)) = model_ref.split_once('/') {
-                    self.deleted_model_refs.remove(&(p.to_string(), id.to_string()));
-                }
-            }
-            self.ensure_selected_model_visible(cx);
-            self.end_async_op(&op_key, cx);
-            let msg = crate::i18n::tr(self.locale, "toast.modelUpdated");
-            self.show_success_toast(msg, cx);
-            return;
-        }
-        let client = self.client.clone();
+    /// Enables or disables every model of a provider in the enabled-model list.
+    pub fn set_provider_enabled(&mut self, provider_id: String, enabled: bool, cx: &mut Context<Self>) {
+        let local_refs: Vec<String> = self
+            .enabled_models_overview
+            .providers
+            .iter()
+            .filter(|p| p.id == provider_id)
+            .flat_map(|p| p.models.iter().map(|m| m.model_ref.clone()))
+            .chain(
+                self.configured_providers
+                    .iter()
+                    .filter(|p| p.id == provider_id)
+                    .flat_map(|p| p.models.iter().map(|m| format!("{}/{}", p.id, m.id))),
+            )
+            .collect();
         let cwd = self.active_cwd.to_string_lossy().into_owned();
-        let entity = cx.entity().clone();
-        cx.spawn(async move |_, cx| {
-            let res = client
-                .set_enabled_model(json!({
-                    "op": "models",
-                    "refs": [model_ref],
-                    "enabled": enabled,
-                    "cwd": cwd,
-                }))
-                .await;
-            let _ = entity.update(cx, |s, cx| {
-                s.end_async_op(&op_key, cx);
-                match res {
-                    Ok(res) => {
-                        if enabled {
-                            if let Some((p, id)) = model_ref.split_once('/') {
-                                s.deleted_model_refs.remove(&(p.to_string(), id.to_string()));
-                            }
+        let pid_local = provider_id.clone();
+        let pid_clean = provider_id.clone();
+        self.mutate_enabled_models(
+            format!("provider:enable:{provider_id}"),
+            enabled,
+            local_refs,
+            json!({ "op": "provider", "provider": provider_id, "enabled": enabled, "cwd": cwd }),
+            move |s| {
+                for prov in &mut s.enabled_models_overview.providers {
+                    if prov.id == pid_local {
+                        for m in &mut prov.models {
+                            m.enabled = enabled;
                         }
-                        s.apply_enabled_models_response(&res);
-                        s.ensure_selected_model_visible(cx);
-                        s.refresh_from_sidecar(cx);
-                        let msg = crate::i18n::tr(s.locale, "toast.modelUpdated");
-                        s.show_success_toast(msg, cx);
+                        prov.enabled_count = if enabled { prov.models.len() } else { 0 };
                     }
-                    Err(e) => s.show_error_toast(e.to_string(), cx),
                 }
-            });
-        })
-        .detach();
+                for m in &mut s.models {
+                    if m.provider == pid_local {
+                        m.enabled = Some(enabled);
+                    }
+                }
+            },
+            move |s| {
+                if enabled {
+                    s.deleted_model_refs.retain(|(p, _)| p != &pid_clean);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Enables or disables one model reference (`provider/model`) in the enabled-model list.
+    pub fn set_model_enabled(&mut self, model_ref: String, enabled: bool, cx: &mut Context<Self>) {
+        let cwd = self.active_cwd.to_string_lossy().into_owned();
+        let ref_local = model_ref.clone();
+        let ref_clean = model_ref.clone();
+        self.mutate_enabled_models(
+            format!("model:enable:{model_ref}"),
+            enabled,
+            vec![model_ref.clone()],
+            json!({ "op": "models", "refs": [model_ref], "enabled": enabled, "cwd": cwd }),
+            move |s| {
+                for prov in &mut s.enabled_models_overview.providers {
+                    for m in &mut prov.models {
+                        if m.model_ref == ref_local || format!("{}/{}", prov.id, m.id) == ref_local {
+                            m.enabled = enabled;
+                        }
+                    }
+                    prov.enabled_count = prov.models.iter().filter(|m| m.enabled).count();
+                }
+                for m in &mut s.models {
+                    if format!("{}/{}", m.provider, m.id) == ref_local {
+                        m.enabled = Some(enabled);
+                    }
+                }
+            },
+            move |s| {
+                if enabled {
+                    if let Some((p, id)) = ref_clean.split_once('/') {
+                        s.deleted_model_refs.remove(&(p.to_string(), id.to_string()));
+                    }
+                }
+            },
+            cx,
+        );
     }
 
     /// Rewrites one provider's editable fields in `models.json` (id stays the key).
@@ -3540,64 +3537,36 @@ impl AppState {
         supports_developer_role: Option<bool>,
         cx: &mut Context<Self>,
     ) {
-        let mut config = if self.configured_providers_raw.is_object() {
-            self.configured_providers_raw.clone()
-        } else {
-            json!({ "providers": {} })
-        };
+        let mut config = self.clone_models_config();
         if let Some(entry) = config
             .get_mut("providers")
             .and_then(Value::as_object_mut)
             .and_then(|p| p.get_mut(&provider_id))
             .and_then(Value::as_object_mut)
         {
-            if display_name.trim().is_empty() {
+            let (dn, bu, ap, ak) = (display_name.trim(), base_url.trim(), api.trim(), api_key.trim());
+            if dn.is_empty() {
                 entry.remove("name");
-            } else if display_name.trim() != provider_id || entry.contains_key("name") {
-                entry.insert("name".to_string(), json!(display_name.trim()));
+            } else if dn != provider_id || entry.contains_key("name") {
+                entry.insert("name".to_string(), json!(dn));
             }
-            if base_url.trim().is_empty() {
-                entry.remove("baseUrl");
-            } else {
-                entry.insert("baseUrl".to_string(), json!(base_url.trim()));
-            }
-            if !api.trim().is_empty() {
-                entry.insert("api".to_string(), json!(api.trim()));
-            }
-            if api_key.trim().is_empty() {
-                entry.remove("apiKey");
-            } else {
-                entry.insert("apiKey".to_string(), json!(api_key.trim()));
-            }
-            if api.trim() == "openai-completions" {
+            if bu.is_empty() { entry.remove("baseUrl"); } else { entry.insert("baseUrl".to_string(), json!(bu)); }
+            if !ap.is_empty() { entry.insert("api".to_string(), json!(ap)); }
+            if ak.is_empty() { entry.remove("apiKey"); } else { entry.insert("apiKey".to_string(), json!(ak)); }
+            if ap == "openai-completions" {
                 if let Some(val) = supports_developer_role {
-                    let compat_entry = entry
-                        .entry("compat".to_string())
-                        .or_insert_with(|| json!({}));
-                    if !compat_entry.is_object() {
-                        *compat_entry = json!({});
+                    let compat = entry.entry("compat".to_string()).or_insert_with(|| json!({}));
+                    if !compat.is_object() {
+                        *compat = json!({});
                     }
-                    if let Some(compat_obj) = compat_entry.as_object_mut() {
-                        compat_obj.insert("supportsDeveloperRole".to_string(), json!(val));
+                    if let Some(obj) = compat.as_object_mut() {
+                        obj.insert("supportsDeveloperRole".to_string(), json!(val));
                     }
                 }
             }
         }
         self.discover_error = None;
-        let _ = crate::client::local_store::save_models_config_local(&config);
-        self.apply_models_config_response(&crate::client::local_store::read_models_config_local());
-        if self.sidecar_connected {
-            let client = self.client.clone();
-            let entity = cx.entity().clone();
-            cx.spawn(async move |_, cx| {
-                let _ = client.put_models_config(config).await;
-                let _ = entity.update(cx, |s, cx| {
-                    s.refresh_from_sidecar(cx);
-                });
-            })
-            .detach();
-        }
-        cx.notify();
+        self.save_models_config_and_refresh(config, cx);
     }
 
     /// Rewrites one model entry of a provider in `models.json`.
@@ -3609,11 +3578,7 @@ impl AppState {
         model: ConfiguredModelInfo,
         cx: &mut Context<Self>,
     ) {
-        let mut config = if self.configured_providers_raw.is_object() {
-            self.configured_providers_raw.clone()
-        } else {
-            json!({ "providers": {} })
-        };
+        let mut config = self.clone_models_config();
         if let Some(arr) = config
             .get_mut("providers")
             .and_then(|p| p.get_mut(&provider_id))
@@ -3625,71 +3590,24 @@ impl AppState {
                 .find(|m| m.get("id").and_then(Value::as_str) == Some(old_model_id.as_str()))
                 .and_then(Value::as_object)
                 .cloned();
-            let mut obj = existing.unwrap_or_default();
-            obj.insert("id".to_string(), json!(model.id));
-            if let Some(name) = model.name.filter(|s| !s.trim().is_empty()) {
-                obj.insert("name".to_string(), json!(name));
+            let val = Value::Object(Self::configured_model_to_obj(existing, model));
+            if let Some(slot) = arr.iter_mut().find(|m| m.get("id").and_then(Value::as_str) == Some(old_model_id.as_str())) {
+                *slot = val;
             } else {
-                obj.remove("name");
-            }
-            if let Some(cw) = model.context_window {
-                obj.insert("contextWindow".to_string(), json!(cw));
-            } else {
-                obj.remove("contextWindow");
-            }
-            if let Some(mi) = model.max_input_tokens {
-                obj.insert("maxInput".to_string(), json!(mi));
-            } else {
-                obj.remove("maxInput");
-            }
-            if let Some(mt) = model.max_tokens {
-                obj.insert("maxTokens".to_string(), json!(mt));
-            } else {
-                obj.remove("maxTokens");
-            }
-            if !model.input.is_empty() {
-                obj.insert("input".to_string(), json!(model.input));
-            }
-            obj.insert("reasoning".to_string(), json!(model.reasoning));
-
-            if let Some(slot) = arr
-                .iter_mut()
-                .find(|m| m.get("id").and_then(Value::as_str) == Some(old_model_id.as_str()))
-            {
-                *slot = Value::Object(obj);
-            } else {
-                arr.push(Value::Object(obj));
+                arr.push(val);
             }
         }
-        let _ = crate::client::local_store::save_models_config_local(&config);
-        self.apply_models_config_response(&crate::client::local_store::read_models_config_local());
-        if self.sidecar_connected {
-            let client = self.client.clone();
-            let entity = cx.entity().clone();
-            cx.spawn(async move |_, cx| {
-                let _ = client.put_models_config(config).await;
-                let _ = entity.update(cx, |s, cx| {
-                    s.refresh_from_sidecar(cx);
-                });
-            })
-            .detach();
-        }
-        cx.notify();
+        self.save_models_config_and_refresh(config, cx);
     }
 
     pub fn delete_configured_provider(&mut self, provider_id: String, cx: &mut Context<Self>) {
         let del_key = format!("provider:{provider_id}");
-        if self.settings_deleting_keys.contains(&del_key) {
+        if !self.settings_deleting_keys.insert(del_key.clone()) {
             return;
         }
-        self.settings_deleting_keys.insert(del_key.clone());
         cx.notify();
 
-        let mut config = if self.configured_providers_raw.is_object() {
-            self.configured_providers_raw.clone()
-        } else {
-            json!({ "providers": {} })
-        };
+        let mut config = self.clone_models_config();
         if let Some(provs) = config.get_mut("providers").and_then(Value::as_object_mut) {
             provs.remove(&provider_id);
         }
@@ -3701,39 +3619,29 @@ impl AppState {
             .flat_map(|p| p.models.iter().map(|m| m.model_ref.clone()))
             .collect();
 
-        let sidecar_connected = self.sidecar_connected;
-        let client = self.client.clone();
-        let cwd_str = self.active_cwd.to_string_lossy().into_owned();
-        let entity = cx.entity().clone();
+        let (sidecar_connected, client, cwd_str, entity) = (
+            self.sidecar_connected,
+            self.client.clone(),
+            self.active_cwd.to_string_lossy().into_owned(),
+            cx.entity().clone(),
+        );
         cx.spawn(async move |_, cx| {
             smol::Timer::after(std::time::Duration::from_millis(250)).await;
             let _ = crate::client::local_store::save_models_config_local(&config);
             let _ = crate::client::local_store::delete_provider_auth_local(&provider_id);
             if !disable_refs.is_empty() {
                 let _ = crate::client::local_store::update_enabled_models_local(&json!({
-                    "action": "set",
-                    "models": disable_refs,
-                    "enabled": false,
+                    "action": "set", "models": disable_refs, "enabled": false,
                 }));
             }
             if sidecar_connected {
                 if !disable_refs.is_empty() {
-                    let _ = client
-                        .set_enabled_model(json!({
-                            "op": "provider",
-                            "provider": provider_id,
-                            "enabled": false,
-                            "cwd": cwd_str,
-                        }))
-                        .await;
+                    let _ = client.set_enabled_model(json!({
+                        "op": "provider", "provider": provider_id, "enabled": false, "cwd": cwd_str,
+                    })).await;
                 }
                 let _ = client.put_models_config(config).await;
-                let _ = client
-                    .set_enabled_model(json!({
-                        "op": "prune",
-                        "cwd": cwd_str,
-                    }))
-                    .await;
+                let _ = client.set_enabled_model(json!({ "op": "prune", "cwd": cwd_str })).await;
                 let _ = client.refresh_model_catalog().await;
             }
             let local_cfg = crate::client::local_store::read_models_config_local();
@@ -3760,11 +3668,7 @@ impl AppState {
                 s.models.retain(|m| m.provider != provider_id);
                 s.apply_models_config_response(&local_cfg);
                 s.ensure_selected_model_visible(cx);
-                if sidecar_connected {
-                    s.refresh_from_sidecar(cx);
-                } else {
-                    cx.notify();
-                }
+                if sidecar_connected { s.refresh_from_sidecar(cx); } else { cx.notify(); }
             });
         })
         .detach();
@@ -3777,17 +3681,12 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let del_key = format!("model:{provider_id}:{model_id}");
-        if self.settings_deleting_keys.contains(&del_key) {
+        if !self.settings_deleting_keys.insert(del_key.clone()) {
             return;
         }
-        self.settings_deleting_keys.insert(del_key.clone());
         cx.notify();
 
-        let mut config = if self.configured_providers_raw.is_object() {
-            self.configured_providers_raw.clone()
-        } else {
-            json!({ "providers": {} })
-        };
+        let mut config = self.clone_models_config();
         if let Some(arr) = config
             .get_mut("providers")
             .and_then(|p| p.get_mut(&provider_id))
@@ -3799,17 +3698,13 @@ impl AppState {
         let _ = crate::client::local_store::save_models_config_local(&config);
         let model_ref = format!("{provider_id}/{model_id}");
         let _ = crate::client::local_store::update_enabled_models_local(&json!({
-            "action": "set",
-            "models": [model_ref],
-            "enabled": false,
+            "action": "set", "models": [model_ref], "enabled": false,
         }));
         if self.discover_error.as_ref().is_some_and(|(pid, _)| pid == &provider_id) {
             self.discover_error = None;
         }
-        self.deleted_model_refs
-            .insert((provider_id.clone(), model_id.clone()));
-        self.models
-            .retain(|m| !(m.provider == provider_id && m.id == model_id));
+        self.deleted_model_refs.insert((provider_id.clone(), model_id.clone()));
+        self.models.retain(|m| !(m.provider == provider_id && m.id == model_id));
         for prov in &mut self.enabled_models_overview.providers {
             if prov.id == provider_id {
                 prov.models.retain(|m| m.id != model_id);
@@ -3818,26 +3713,15 @@ impl AppState {
         }
         self.apply_models_config_response(&crate::client::local_store::read_models_config_local());
         self.ensure_selected_model_visible(cx);
+        let entity = cx.entity().clone();
         if self.sidecar_connected {
-            let client = self.client.clone();
-            let entity = cx.entity().clone();
-            let cwd_str = self.active_cwd.to_string_lossy().into_owned();
+            let (client, cwd_str) = (self.client.clone(), self.active_cwd.to_string_lossy().into_owned());
             cx.spawn(async move |_, cx| {
-                let _ = client
-                    .set_enabled_model(json!({
-                        "op": "models",
-                        "refs": [model_ref],
-                        "enabled": false,
-                        "cwd": cwd_str,
-                    }))
-                    .await;
+                let _ = client.set_enabled_model(json!({
+                    "op": "models", "refs": [model_ref], "enabled": false, "cwd": cwd_str,
+                })).await;
                 let _ = client.put_models_config(config).await;
-                let _ = client
-                    .set_enabled_model(json!({
-                        "op": "prune",
-                        "cwd": cwd_str,
-                    }))
-                    .await;
+                let _ = client.set_enabled_model(json!({ "op": "prune", "cwd": cwd_str })).await;
                 let _ = client.refresh_model_catalog().await;
                 let _ = entity.update(cx, |s, cx| {
                     s.settings_deleting_keys.remove(&del_key);
@@ -3846,7 +3730,6 @@ impl AppState {
             })
             .detach();
         } else {
-            let entity = cx.entity().clone();
             cx.spawn(async move |_, cx| {
                 smol::Timer::after(std::time::Duration::from_millis(250)).await;
                 let _ = entity.update(cx, |s, cx| {
@@ -3868,41 +3751,17 @@ impl AppState {
         if models.is_empty() {
             return;
         }
-        let mut config = if self.configured_providers_raw.is_object() {
-            self.configured_providers_raw.clone()
-        } else {
-            json!({ "providers": {} })
-        };
-
-        if let Some(provs) = config.get_mut("providers").and_then(Value::as_object_mut) {
-            let entry = provs.entry(provider_id.clone()).or_insert_with(|| json!({}));
-            if let Some(pobj) = entry.as_object_mut() {
-                let arr = pobj.entry("models").or_insert_with(|| json!([]));
-                if let Some(vec) = arr.as_array_mut() {
-                    for model in models {
-                        let mut obj = serde_json::Map::new();
-                        obj.insert("id".to_string(), json!(model.id));
-                        if let Some(name) = model.name.filter(|s| !s.trim().is_empty()) {
-                            obj.insert("name".to_string(), json!(name));
-                        }
-                        if let Some(cw) = model.context_window {
-                            obj.insert("contextWindow".to_string(), json!(cw));
-                        }
-                        if let Some(mi) = model.max_input_tokens {
-                            obj.insert("maxInput".to_string(), json!(mi));
-                        }
-                        if let Some(mt) = model.max_tokens {
-                            obj.insert("maxTokens".to_string(), json!(mt));
-                        }
-                        if !model.input.is_empty() {
-                            obj.insert("input".to_string(), json!(model.input));
-                        }
-                        obj.insert("reasoning".to_string(), json!(model.reasoning));
-
-                        vec.retain(|m| m.get("id").and_then(Value::as_str) != Some(model.id.as_str()));
-                        vec.push(Value::Object(obj));
-                    }
-                }
+        let mut config = self.clone_models_config();
+        if let Some(vec) = config
+            .get_mut("providers")
+            .and_then(Value::as_object_mut)
+            .and_then(|provs| provs.entry(provider_id.clone()).or_insert_with(|| json!({})).as_object_mut())
+            .and_then(|pobj| pobj.entry("models").or_insert_with(|| json!([])).as_array_mut())
+        {
+            for model in models {
+                let mid = model.id.clone();
+                vec.retain(|m| m.get("id").and_then(Value::as_str) != Some(mid.as_str()));
+                vec.push(Value::Object(Self::configured_model_to_obj(None, model)));
             }
         }
         self.expanded_configured_providers.insert(provider_id.clone());
@@ -3913,27 +3772,11 @@ impl AppState {
             .and_then(|p| p.get("models"))
             .and_then(Value::as_array)
         {
-            for m in arr {
-                if let Some(mid) = m.get("id").and_then(Value::as_str) {
-                    self.deleted_model_refs
-                        .remove(&(provider_id.clone(), mid.to_string()));
-                }
+            for mid in arr.iter().filter_map(|m| m.get("id").and_then(Value::as_str)) {
+                self.deleted_model_refs.remove(&(provider_id.clone(), mid.to_string()));
             }
         }
-        let _ = crate::client::local_store::save_models_config_local(&config);
-        self.apply_models_config_response(&crate::client::local_store::read_models_config_local());
-        if self.sidecar_connected {
-            let client = self.client.clone();
-            let entity = cx.entity().clone();
-            cx.spawn(async move |_, cx| {
-                let _ = client.put_models_config(config).await;
-                let _ = entity.update(cx, |s, cx| {
-                    s.refresh_from_sidecar(cx);
-                });
-            })
-            .detach();
-        }
-        cx.notify();
+        self.save_models_config_and_refresh(config, cx);
     }
 
     pub fn add_model_to_configured_provider(
@@ -3942,71 +3785,7 @@ impl AppState {
         model: ConfiguredModelInfo,
         cx: &mut Context<Self>,
     ) {
-        let mut config = if self.configured_providers_raw.is_object() {
-            self.configured_providers_raw.clone()
-        } else {
-            json!({ "providers": {} })
-        };
-        let mut obj = serde_json::Map::new();
-        obj.insert("id".to_string(), json!(model.id));
-        if let Some(name) = model.name.filter(|s| !s.trim().is_empty()) {
-            obj.insert("name".to_string(), json!(name));
-        }
-        if let Some(cw) = model.context_window {
-            obj.insert("contextWindow".to_string(), json!(cw));
-        }
-        if let Some(mi) = model.max_input_tokens {
-            obj.insert("maxInput".to_string(), json!(mi));
-        }
-        if let Some(mt) = model.max_tokens {
-            obj.insert("maxTokens".to_string(), json!(mt));
-        }
-        if !model.input.is_empty() {
-            obj.insert("input".to_string(), json!(model.input));
-        }
-        obj.insert("reasoning".to_string(), json!(model.reasoning));
-
-        if let Some(provs) = config.get_mut("providers").and_then(Value::as_object_mut) {
-            let entry = provs.entry(provider_id.clone()).or_insert_with(|| json!({}));
-            if let Some(pobj) = entry.as_object_mut() {
-                let arr = pobj.entry("models").or_insert_with(|| json!([]));
-                if let Some(vec) = arr.as_array_mut() {
-                    vec.retain(|m| {
-                        m.get("id").and_then(Value::as_str) != Some(model.id.as_str())
-                    });
-                    vec.push(Value::Object(obj));
-                }
-            }
-        }
-        self.expanded_configured_providers.insert(provider_id.clone());
-        self.discover_error = None;
-        if let Some(arr) = config
-            .get("providers")
-            .and_then(|p| p.get(&provider_id))
-            .and_then(|p| p.get("models"))
-            .and_then(Value::as_array)
-        {
-            for m in arr {
-                if let Some(mid) = m.get("id").and_then(Value::as_str) {
-                    self.deleted_model_refs
-                        .remove(&(provider_id.clone(), mid.to_string()));
-                }
-            }
-        }
-        let _ = crate::client::local_store::save_models_config_local(&config);
-        self.apply_models_config_response(&crate::client::local_store::read_models_config_local());
-        if self.sidecar_connected {
-            let client = self.client.clone();
-            let entity = cx.entity().clone();
-            cx.spawn(async move |_, cx| {
-                let _ = client.put_models_config(config).await;
-                let _ = entity.update(cx, |s, cx| {
-                    s.refresh_from_sidecar(cx);
-                });
-            })
-            .detach();
-        }
-        cx.notify();
+        self.add_models_to_configured_provider(provider_id, vec![model], cx);
     }
 
     pub fn discover_models_for_provider(&mut self, provider_id: String, cx: &mut Context<Self>) {
@@ -4581,194 +4360,117 @@ impl AppState {
     }
 
     pub fn apply_mcp_response(&mut self, val: &Value) {
-        if let Some(trusted) = val
-            .get("project")
-            .and_then(|p| p.get("trust"))
-            .and_then(|t| t.get("trusted"))
-            .and_then(Value::as_bool)
-        {
+        if let Some(trusted) = val.pointer("/project/trust/trusted").and_then(Value::as_bool) {
             self.mcp_project_trusted = trusted;
         }
         if let Some(arr) = val.get("servers").and_then(Value::as_array) {
-            let mut out = Vec::with_capacity(arr.len());
-            for s in arr {
-                let name = s.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                if name.is_empty() {
-                    continue;
-                }
-                let scope = s.get("scope").and_then(Value::as_str).unwrap_or("global").to_string();
-                let transport = s
-                    .get("transport")
-                    .and_then(Value::as_str)
-                    .unwrap_or("stdio")
-                    .to_string();
-                let enabled = s.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                let trusted = s
-                    .get("trusted")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(scope != "project" || self.mcp_project_trusted);
-                let status = s
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        if !enabled {
-                            Some("disabled")
-                        } else if !trusted {
-                            Some("untrusted")
-                        } else {
-                            Some("configured")
-                        }
+            self.mcp_servers = arr
+                .iter()
+                .filter_map(|s| {
+                    let name = s.get("name").and_then(Value::as_str).filter(|n| !n.is_empty())?.to_string();
+                    let scope = s.get("scope").and_then(Value::as_str).unwrap_or("global").to_string();
+                    let enabled = s.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                    let trusted = s.get("trusted").and_then(Value::as_bool).unwrap_or(scope != "project" || self.mcp_project_trusted);
+                    let status = s
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or(if !enabled { "disabled" } else if !trusted { "untrusted" } else { "configured" })
+                        .to_string();
+                    Some(McpServerRow {
+                        name,
+                        scope,
+                        transport: s.get("transport").and_then(Value::as_str).unwrap_or("stdio").to_string(),
+                        status,
+                        enabled,
+                        tools_count: s.get("toolsCount").and_then(Value::as_u64).unwrap_or(0) as usize,
+                        trusted,
+                        needs_auth: s.get("needsAuth").and_then(Value::as_bool).unwrap_or(false),
+                        error: s.get("error").and_then(Value::as_str).map(String::from),
                     })
-                    .unwrap_or("configured")
-                    .to_string();
-                let tools_count = s.get("toolsCount").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let needs_auth = s.get("needsAuth").and_then(Value::as_bool).unwrap_or(false);
-                let error = s.get("error").and_then(Value::as_str).map(String::from);
-                out.push(McpServerRow {
-                    name,
-                    scope,
-                    transport,
-                    status,
-                    enabled,
-                    tools_count,
-                    trusted,
-                    needs_auth,
-                    error,
-                });
-            }
-            self.mcp_servers = out;
+                })
+                .collect();
         }
     }
 
     fn apply_skills_response(&mut self, val: &Value) {
         if let Some(arr) = val.get("skills").and_then(Value::as_array) {
-            let mut out = Vec::with_capacity(arr.len());
-            for s in arr {
-                let name = s.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                if name.is_empty() {
-                    continue;
-                }
-                let description = s
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let source = s
-                    .get("source")
-                    .and_then(Value::as_str)
-                    .unwrap_or("user")
-                    .to_string();
-                let file_path = s
-                    .get("filePath")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let disable_model_invocation = s
-                    .get("disableModelInvocation")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                out.push(SkillRow {
-                    name,
-                    description,
-                    source,
-                    file_path,
-                    disable_model_invocation,
-                    enabled: !disable_model_invocation,
-                });
-            }
-            self.skills = out;
+            self.skills = arr
+                .iter()
+                .filter_map(|s| {
+                    let name = s.get("name").and_then(Value::as_str).filter(|n| !n.is_empty())?.to_string();
+                    let disable_model_invocation = s.get("disableModelInvocation").and_then(Value::as_bool).unwrap_or(false);
+                    Some(SkillRow {
+                        name,
+                        description: s.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+                        source: s.get("source").and_then(Value::as_str).unwrap_or("user").to_string(),
+                        file_path: s.get("filePath").and_then(Value::as_str).unwrap_or("").to_string(),
+                        disable_model_invocation,
+                        enabled: !disable_model_invocation,
+                    })
+                })
+                .collect();
         }
     }
 
     pub fn apply_plugins_response(&mut self, val: &Value) {
-        let mut out = Vec::new();
-        if let Some(arr) = val.get("packages").and_then(Value::as_array) {
-            for p in arr {
-                let source = p.get("source").and_then(Value::as_str).unwrap_or("").to_string();
-                let pkg_name = p
-                    .get("packageName")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                let name = pkg_name.clone().unwrap_or_else(|| source.clone());
-                if name.is_empty() {
-                    continue;
-                }
-                let scope = p.get("scope").and_then(Value::as_str).unwrap_or("global").to_string();
-                let version = p
-                    .get("version")
-                    .or_else(|| p.get("configuredVersion"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("—")
-                    .to_string();
-                let description = p.get("description").and_then(Value::as_str).map(String::from);
-                let disabled = p.get("disabled").and_then(Value::as_bool).unwrap_or(false);
-                let status = p
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or(if disabled { "disabled" } else { "loaded" })
-                    .to_string();
-                let counts = p.get("counts");
-                let ext = counts.and_then(|c| c.get("extensions")).and_then(Value::as_u64).unwrap_or(0);
-                let skl = counts.and_then(|c| c.get("skills")).and_then(Value::as_u64).unwrap_or(0);
-                let prm = counts.and_then(|c| c.get("prompts")).and_then(Value::as_u64).unwrap_or(0);
-                let thm = counts.and_then(|c| c.get("themes")).and_then(Value::as_u64).unwrap_or(0);
-                let mut parts = Vec::new();
-                if ext > 0 { parts.push(format!("{ext} ext")); }
-                if skl > 0 { parts.push(format!("{skl} skills")); }
-                if prm > 0 { parts.push(format!("{prm} prompts")); }
-                if thm > 0 { parts.push(format!("{thm} themes")); }
-                out.push(PluginRow {
-                    name,
-                    source,
-                    scope,
-                    version,
-                    description,
-                    latest_version: None,
-                    enabled: !disabled,
-                    status,
-                    resource_summary: parts.join(" · "),
-                });
-            }
+        self.plugins = if let Some(arr) = val.get("packages").and_then(Value::as_array) {
+            arr.iter()
+                .filter_map(|p| {
+                    let source = p.get("source").and_then(Value::as_str).unwrap_or("").to_string();
+                    let name = p
+                        .get("packageName")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| source.clone());
+                    if name.is_empty() { return None; }
+                    let disabled = p.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+                    let counts = p.get("counts");
+                    let parts: Vec<String> = [("extensions", "ext"), ("skills", "skills"), ("prompts", "prompts"), ("themes", "themes")]
+                        .into_iter()
+                        .filter_map(|(k, lbl)| {
+                            let n = counts.and_then(|c| c.get(k)).and_then(Value::as_u64).unwrap_or(0);
+                            (n > 0).then(|| format!("{n} {lbl}"))
+                        })
+                        .collect();
+                    Some(PluginRow {
+                        name,
+                        source,
+                        scope: p.get("scope").and_then(Value::as_str).unwrap_or("global").to_string(),
+                        version: p.get("version").or_else(|| p.get("configuredVersion")).and_then(Value::as_str).unwrap_or("—").to_string(),
+                        description: p.get("description").and_then(Value::as_str).map(String::from),
+                        latest_version: None,
+                        enabled: !disabled,
+                        status: p.get("status").and_then(Value::as_str).unwrap_or(if disabled { "disabled" } else { "loaded" }).to_string(),
+                        resource_summary: parts.join(" · "),
+                    })
+                })
+                .collect()
         } else if let Some(arr) = val.get("plugins").and_then(Value::as_array) {
-            out = arr
-                .iter()
-                .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                .collect();
-        }
-        self.plugins = out;
+            arr.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()
+        } else {
+            Vec::new()
+        };
     }
 
     fn apply_subagents_response(&mut self, val: &Value) {
         if let Some(arr) = val.get("profiles").and_then(Value::as_array) {
-            let mut out = Vec::with_capacity(arr.len());
-            for p in arr {
-                let name = p.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                if name.is_empty() {
-                    continue;
-                }
-                let display_name = p.get("displayName").and_then(Value::as_str).map(String::from);
-                let scope = p.get("scope").and_then(Value::as_str).unwrap_or("builtin").to_string();
-                let built_in = scope == "builtin"
-                    || p.get("builtIn").and_then(Value::as_bool).unwrap_or(false);
-                let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                let model = p.get("model").and_then(Value::as_str).map(String::from);
-                let description = p
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                out.push(SubagentProfileRow {
-                    name,
-                    display_name,
-                    scope,
-                    built_in,
-                    enabled,
-                    model,
-                    description,
-                });
-            }
-            self.subagents = out;
+            self.subagents = arr
+                .iter()
+                .filter_map(|p| {
+                    let name = p.get("name").and_then(Value::as_str).filter(|n| !n.is_empty())?.to_string();
+                    let scope = p.get("scope").and_then(Value::as_str).unwrap_or("builtin").to_string();
+                    Some(SubagentProfileRow {
+                        name,
+                        display_name: p.get("displayName").and_then(Value::as_str).map(String::from),
+                        built_in: scope == "builtin" || p.get("builtIn").and_then(Value::as_bool).unwrap_or(false),
+                        scope,
+                        enabled: p.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                        model: p.get("model").and_then(Value::as_str).map(String::from),
+                        description: p.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+                    })
+                })
+                .collect();
         }
     }
 
@@ -4776,28 +4478,11 @@ impl AppState {
         let settings = val.get("settings");
         let effective = val.get("effective");
         self.network_proxy = NetworkProxyState {
-            enabled: settings
-                .and_then(|s| s.get("enabled"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            url: settings
-                .and_then(|s| s.get("url"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            no_proxy: settings
-                .and_then(|s| s.get("noProxy"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            effective_url: effective
-                .and_then(|e| e.get("url"))
-                .and_then(Value::as_str)
-                .map(String::from),
-            effective_source: effective
-                .and_then(|e| e.get("source"))
-                .and_then(Value::as_str)
-                .map(String::from),
+            enabled: settings.and_then(|s| s.get("enabled")).and_then(Value::as_bool).unwrap_or(false),
+            url: settings.and_then(|s| s.get("url")).and_then(Value::as_str).unwrap_or("").to_string(),
+            no_proxy: settings.and_then(|s| s.get("noProxy")).and_then(Value::as_str).unwrap_or("").to_string(),
+            effective_url: effective.and_then(|e| e.get("url")).and_then(Value::as_str).map(String::from),
+            effective_source: effective.and_then(|e| e.get("source")).and_then(Value::as_str).map(String::from),
             local: val.get("local").and_then(Value::as_bool).unwrap_or(true),
         };
     }
@@ -4963,27 +4648,14 @@ impl AppState {
             }
         }
         let id = self.controller.alloc_msg_id();
-        self.messages.push(ChatMessage {
-            id,
-            entry_id: None,
-            role: MessageRole::Assistant,
-            model_label,
-            timestamp: SharedString::from("streaming"),
-            thinking: SharedString::from(thinking),
-            process_steps: steps,
-            process_message_count: 1,
-            thinking_ms: None,
-            thinking_expanded: false,
-            content: text,
-            tool_calls,
-            attachments: Vec::new(),
-            is_streaming: true,
-            turn_duration_ms: None,
-            token_summary: None,
-            turn_usage: None,
-            stop_reason: None,
-            error_message: None,
-        });
+        let mut msg = ChatMessage::simple(id, MessageRole::Assistant, text);
+        msg.model_label = model_label;
+        msg.timestamp = SharedString::from("streaming");
+        msg.thinking = SharedString::from(thinking);
+        msg.process_steps = steps;
+        msg.tool_calls = tool_calls;
+        msg.is_streaming = true;
+        self.messages.push(msg);
     }
 
     pub fn subscribe_running_events(&mut self, cx: &mut Context<Self>) {
@@ -5691,6 +5363,96 @@ impl AppState {
         self.controller.sse_task = Some(task);
     }
 
+    fn update_tool_call_in_last_msg(
+        &mut self,
+        tool_call_id: &str,
+        match_empty_id: bool,
+        mut apply: impl FnMut(&mut ToolCallItem),
+    ) {
+        let Some(last) = self.messages.last_mut() else { return; };
+        for tc in last.tool_calls.iter_mut().rev() {
+            if tc.id.as_ref() == tool_call_id || (match_empty_id && tool_call_id.is_empty()) {
+                apply(tc);
+                break;
+            }
+        }
+        for step in last.process_steps.iter_mut().rev() {
+            if let ProcessStep::ToolCall(tc) = step {
+                if tc.id.as_ref() == tool_call_id || (match_empty_id && tool_call_id.is_empty()) {
+                    apply(tc);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn archive_last_assistant_error(&mut self) {
+        if let Some(last) = self.messages.last_mut() {
+            if last.role == MessageRole::Assistant {
+                if let Some(prev_err) = last.error_message.take() {
+                    last.process_steps
+                        .push(ProcessStep::Thinking(SharedString::from(format!("⚠️ {prev_err}"))));
+                    last.stop_reason = None;
+                }
+            }
+        }
+    }
+
+    fn apply_todo_tool_result(
+        &mut self,
+        details_val: Option<&Value>,
+        output_text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.todos_from_tool = true;
+        let updated_from_details = details_val
+            .and_then(parse_todo_tool_details)
+            .map(|items| {
+                if !items.is_empty() {
+                    self.todos_hidden = false;
+                    self.todos_hidden_session = None;
+                }
+                self.set_todos(items);
+            })
+            .is_some();
+        if !updated_from_details && !output_text.is_empty() {
+            if !output_text.starts_with("No tasks") && !output_text.starts_with("Cleared ") {
+                self.todos_hidden = false;
+                self.todos_hidden_session = None;
+            }
+            apply_todo_tool_output_text(&mut self.todos, output_text);
+            self.prune_dismissed_todos();
+        }
+        if let Some(sid) = self.active_session_id.clone() {
+            self.sync_active_agent_state(sid, cx);
+        }
+    }
+
+    fn push_sse_user_message_if_absent(&mut self, msg_val: &Value, lookback: usize, cx: &mut Context<Self>) {
+        let user_text = flatten_content_text(msg_val.get("content"));
+        if self.continuing_msg_id.is_some()
+            || user_text.trim() == crate::client::session_controller::IMPLICIT_CONTINUE_PROMPT
+        {
+            return;
+        }
+        if !user_text.trim().is_empty()
+            && !user_text.trim_start().starts_with("/agy ")
+            && user_text.trim() != "/agy"
+        {
+            let already_present = self
+                .messages
+                .iter()
+                .rev()
+                .take(lookback)
+                .any(|m| m.role == MessageRole::User && m.content.trim() == user_text.trim());
+            if !already_present {
+                let id = self.controller.alloc_msg_id();
+                self.messages.push(ChatMessage::simple(id, MessageRole::User, user_text));
+                cx.notify();
+            }
+        }
+    }
+
     fn apply_sse_event(&mut self, event: AgentSseEvent, cx: &mut Context<Self>) {
         match event {
             AgentSseEvent::Connected { is_streaming } => {
@@ -5771,8 +5533,6 @@ impl AppState {
                 self.retry_status = None;
                 self.continuing_msg_id = None;
                 self.continuing_prefix_text.clear();
-        self.continuing_msg_id = None;
-        self.continuing_prefix_text.clear();
                 for m in &mut self.messages {
                     if m.role == MessageRole::Assistant {
                         m.is_streaming = false;
@@ -5878,52 +5638,7 @@ impl AppState {
                     .unwrap_or("assistant");
                 if role == "user" {
                     if let Some(msg_val) = message.as_ref() {
-                        let user_text = flatten_content_text(msg_val.get("content"));
-                        if self.continuing_msg_id.is_some()
-                            || user_text.trim()
-                                == crate::client::session_controller::IMPLICIT_CONTINUE_PROMPT
-                        {
-                            return;
-                        }
-                        if !user_text.trim().is_empty()
-                            && !user_text.trim_start().starts_with("/agy ")
-                            && user_text.trim() != "/agy"
-                        {
-                            let already_present = self
-                                .messages
-                                .iter()
-                                .rev()
-                                .take(3)
-                                .any(|m| {
-                                    m.role == MessageRole::User
-                                        && m.content.trim() == user_text.trim()
-                                });
-                            if !already_present {
-                                let id = self.controller.alloc_msg_id();
-                                self.messages.push(ChatMessage {
-                                    id,
-                                    entry_id: None,
-                                    role: MessageRole::User,
-                                    model_label: None,
-                                    timestamp: current_local_hhmm(),
-                                    thinking: SharedString::default(),
-                                    process_steps: Vec::new(),
-                                    process_message_count: 1,
-                                    thinking_ms: None,
-                                    thinking_expanded: false,
-                                    content: user_text,
-                                    tool_calls: Vec::new(),
-                                    attachments: Vec::new(),
-                                    is_streaming: false,
-                                    turn_duration_ms: None,
-                                    token_summary: None,
-                                    turn_usage: None,
-                                    stop_reason: None,
-                                    error_message: None,
-                                });
-                                cx.notify();
-                            }
-                        }
+                        self.push_sse_user_message_if_absent(msg_val, 3, cx);
                     }
                     return;
                 }
@@ -6019,27 +5734,14 @@ impl AppState {
                     m.is_streaming = false;
                 }
                 let id = self.controller.alloc_msg_id();
-                self.messages.push(ChatMessage {
-                    id,
-                    entry_id: None,
-                    role: MessageRole::Assistant,
-                    model_label,
-                    timestamp: SharedString::from("streaming"),
-                    thinking: SharedString::from(snap_thinking),
-                    process_steps: snap_steps,
-                    process_message_count: 1,
-                    thinking_ms: None,
-                    thinking_expanded: false,
-                    content: snap_text,
-                    tool_calls: snap_tools,
-                    attachments: Vec::new(),
-                    is_streaming: true,
-                    turn_duration_ms: None,
-                    token_summary: None,
-                    turn_usage: None,
-                    stop_reason: None,
-                    error_message: None,
-                });
+                let mut msg = ChatMessage::simple(id, MessageRole::Assistant, snap_text);
+                msg.model_label = model_label;
+                msg.timestamp = SharedString::from("streaming");
+                msg.thinking = SharedString::from(snap_thinking);
+                msg.process_steps = snap_steps;
+                msg.tool_calls = snap_tools;
+                msg.is_streaming = true;
+                self.messages.push(msg);
             }
             AgentSseEvent::MessageUpdate {
                 assistant_message_event,
@@ -6054,28 +5756,11 @@ impl AppState {
 
                 if self.messages.last().map(|m| m.role != MessageRole::Assistant).unwrap_or(true) {
                     let id = self.controller.alloc_msg_id();
-                    let model_label = self.selected_model.as_ref().map(ModelInfo::display_label);
-                    self.messages.push(ChatMessage {
-                        id,
-                        entry_id: None,
-                        role: MessageRole::Assistant,
-                        model_label,
-                        timestamp: SharedString::from("streaming"),
-                        thinking: SharedString::default(),
-                        process_steps: Vec::new(),
-                        process_message_count: 1,
-                        thinking_ms: None,
-                        thinking_expanded: false,
-                        content: String::new(),
-                        tool_calls: Vec::new(),
-                        attachments: Vec::new(),
-                        is_streaming: true,
-                        turn_duration_ms: None,
-                        token_summary: None,
-                        turn_usage: None,
-                        stop_reason: None,
-                        error_message: None,
-                    });
+                    let mut msg = ChatMessage::simple(id, MessageRole::Assistant, String::new());
+                    msg.model_label = self.selected_model.as_ref().map(ModelInfo::display_label);
+                    msg.timestamp = SharedString::from("streaming");
+                    msg.is_streaming = true;
+                    self.messages.push(msg);
                 }
 
                 if let Some(last) = self.messages.last_mut() {
@@ -6223,50 +5908,24 @@ impl AppState {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        let is_error = msg_val
-                            .get("isError")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
+                        let is_error = msg_val.get("isError").and_then(Value::as_bool).unwrap_or(false);
                         let output_text = flatten_content_text(msg_val.get("content"));
                         let details_val = msg_val.get("details");
                         let subagent_sid = extract_subagent_session_id(details_val);
 
-                        if let Some(last) = self.messages.last_mut() {
-                            for tc in last.tool_calls.iter_mut().rev() {
-                                if tc.id.as_ref() == tool_call_id || tool_call_id.is_empty() {
-                                    if resolved_tool_name.is_empty() {
-                                        resolved_tool_name = tc.name.to_string();
-                                    }
-                                    tc.is_running = false;
-                                    tc.is_error = is_error;
-                                    if !output_text.is_empty() {
-                                        tc.output = SharedString::from(output_text.clone());
-                                    }
-                                    if subagent_sid.is_some() {
-                                        tc.subagent_session_id = subagent_sid.clone();
-                                    }
-                                    break;
-                                }
+                        self.update_tool_call_in_last_msg(tool_call_id, true, |tc| {
+                            if resolved_tool_name.is_empty() {
+                                resolved_tool_name = tc.name.to_string();
                             }
-                            for step in last.process_steps.iter_mut().rev() {
-                                if let ProcessStep::ToolCall(tc) = step {
-                                    if tc.id.as_ref() == tool_call_id || tool_call_id.is_empty() {
-                                        if resolved_tool_name.is_empty() {
-                                            resolved_tool_name = tc.name.to_string();
-                                        }
-                                        tc.is_running = false;
-                                        tc.is_error = is_error;
-                                        if !output_text.is_empty() {
-                                            tc.output = SharedString::from(output_text.clone());
-                                        }
-                                        if subagent_sid.is_some() {
-                                            tc.subagent_session_id = subagent_sid.clone();
-                                        }
-                                        break;
-                                    }
-                                }
+                            tc.is_running = false;
+                            tc.is_error = is_error;
+                            if !output_text.is_empty() {
+                                tc.output = SharedString::from(output_text.clone());
                             }
-                        }
+                            if subagent_sid.is_some() {
+                                tc.subagent_session_id = subagent_sid.clone();
+                            }
+                        });
 
                         if let Some(d) = details_val {
                             if d.get("kind").and_then(Value::as_str) == Some("pi-web-subagent") {
@@ -6278,30 +5937,7 @@ impl AppState {
                             && (resolved_tool_name == "todo"
                                 || details_val.and_then(|d| d.get("tasks")).is_some())
                         {
-                            self.todos_from_tool = true;
-                            let updated_from_details = details_val
-                                .and_then(parse_todo_tool_details)
-                                .map(|items| {
-                                    if !items.is_empty() {
-                                        self.todos_hidden = false;
-                                        self.todos_hidden_session = None;
-                                    }
-                                    self.set_todos(items);
-                                })
-                                .is_some();
-                            if !updated_from_details && !output_text.is_empty() {
-                                if !output_text.starts_with("No tasks")
-                                    && !output_text.starts_with("Cleared ")
-                                {
-                                    self.todos_hidden = false;
-                                    self.todos_hidden_session = None;
-                                }
-                                apply_todo_tool_output_text(&mut self.todos, &output_text);
-                                self.prune_dismissed_todos();
-                            }
-                            if let Some(sid) = self.active_session_id.clone() {
-                                self.sync_active_agent_state(sid, cx);
-                            }
+                            self.apply_todo_tool_result(details_val, &output_text, cx);
                         }
                     }
                     cx.notify();
@@ -6312,27 +5948,7 @@ impl AppState {
                         let notice_text = flatten_content_text(msg_val.get("content"));
                         if !notice_text.trim().is_empty() {
                             let id = self.controller.alloc_msg_id();
-                            self.messages.push(ChatMessage {
-                                id,
-                                entry_id: None,
-                                role: MessageRole::Notice,
-                                model_label: None,
-                                timestamp: current_local_hhmm(),
-                                thinking: SharedString::default(),
-                                process_steps: Vec::new(),
-                                process_message_count: 1,
-                                thinking_ms: None,
-                                thinking_expanded: false,
-                                content: notice_text,
-                                tool_calls: Vec::new(),
-                                attachments: Vec::new(),
-                                is_streaming: false,
-                                turn_duration_ms: None,
-                                token_summary: None,
-                                turn_usage: None,
-                                stop_reason: None,
-                                error_message: None,
-                            });
+                            self.messages.push(ChatMessage::simple(id, MessageRole::Notice, notice_text));
                             cx.notify();
                         }
                     }
@@ -6340,52 +5956,7 @@ impl AppState {
                 }
                 if role == "user" {
                     if let Some(msg_val) = message.as_ref() {
-                        let user_text = flatten_content_text(msg_val.get("content"));
-                        if self.continuing_msg_id.is_some()
-                            || user_text.trim()
-                                == crate::client::session_controller::IMPLICIT_CONTINUE_PROMPT
-                        {
-                            return;
-                        }
-                        if !user_text.trim().is_empty()
-                            && !user_text.trim_start().starts_with("/agy ")
-                            && user_text.trim() != "/agy"
-                        {
-                            let already_present = self
-                                .messages
-                                .iter()
-                                .rev()
-                                .take(4)
-                                .any(|m| {
-                                    m.role == MessageRole::User
-                                        && m.content.trim() == user_text.trim()
-                                });
-                            if !already_present {
-                                let id = self.controller.alloc_msg_id();
-                                self.messages.push(ChatMessage {
-                                    id,
-                                    entry_id: None,
-                                    role: MessageRole::User,
-                                    model_label: None,
-                                    timestamp: current_local_hhmm(),
-                                    thinking: SharedString::default(),
-                                    process_steps: Vec::new(),
-                                    process_message_count: 1,
-                                    thinking_ms: None,
-                                    thinking_expanded: false,
-                                    content: user_text,
-                                    tool_calls: Vec::new(),
-                                    attachments: Vec::new(),
-                                    is_streaming: false,
-                                    turn_duration_ms: None,
-                                    token_summary: None,
-                                    turn_usage: None,
-                                    stop_reason: None,
-                                    error_message: None,
-                                });
-                                cx.notify();
-                            }
-                        }
+                        self.push_sse_user_message_if_absent(msg_val, 4, cx);
                     }
                     return;
                 }
@@ -6531,25 +6102,11 @@ impl AppState {
                         .filter(|s| !s.trim().is_empty())
                         .map(String::from);
                     self.tool_subagent_runs.retain(|r| r.id != tool_call_id);
-                    self.tool_subagent_runs.push(SubagentRunInfo {
-                        id: tool_call_id.clone(),
-                        kind: "subagent".to_string(),
-                        label: agent_lbl,
-                        state: "running".to_string(),
-                        started_at: None,
-                        ended_at: None,
-                        model,
-                        thinking: None,
-                        current_tool: None,
-                        turn_count: None,
-                        tool_count: None,
-                        progress_text: task_desc,
-                        session_id: resume_sid,
-                        source: None,
-                        log_path: None,
-                        output_tail: Vec::new(),
-                        children: Vec::new(),
-                    });
+                    let mut run = SubagentRunInfo::simple(tool_call_id.clone(), "subagent", agent_lbl, "running".into());
+                    run.model = model;
+                    run.progress_text = task_desc;
+                    run.session_id = resume_sid;
+                    self.tool_subagent_runs.push(run);
                 } else if let Some(ref a) = args {
                     let is_bg = a.get("background").and_then(Value::as_bool).unwrap_or(false)
                         || a.get("isDaemon").and_then(Value::as_bool).unwrap_or(false)
@@ -6564,25 +6121,10 @@ impl AppState {
                             .map(|s| s.chars().take(64).collect::<String>())
                             .unwrap_or_else(|| tool_name.clone());
                         self.background_task_runs.retain(|r| r.id != tool_call_id);
-                        self.background_task_runs.push(SubagentRunInfo {
-                            id: tool_call_id.clone(),
-                            kind: "background_task".to_string(),
-                            label: lbl,
-                            state: "running".to_string(),
-                            started_at: None,
-                            ended_at: None,
-                            model: None,
-                            thinking: None,
-                            current_tool: Some(tool_name.clone()),
-                            turn_count: None,
-                            tool_count: None,
-                            progress_text: None,
-                            session_id: None,
-                            source: Some("tool".to_string()),
-                            log_path: None,
-                            output_tail: Vec::new(),
-                            children: Vec::new(),
-                        });
+                        let mut bg = SubagentRunInfo::simple(tool_call_id.clone(), "background_task", lbl, "running".into());
+                        bg.current_tool = Some(tool_name.clone());
+                        bg.source = Some("tool".to_string());
+                        self.background_task_runs.push(bg);
                     }
                 }
                 if let Some(last) = self.messages.last_mut() {
@@ -6640,41 +6182,27 @@ impl AppState {
                         }
                     }
                 }
-                if let Some(last) = self.messages.last_mut() {
-                    let out_str = partial_result
-                        .as_ref()
-                        .map(|v| {
-                            let txt = flatten_content_text(v.get("content"));
-                            if !txt.trim().is_empty() {
-                                txt
-                            } else if let Some(s) = v.as_str() {
-                                s.to_string()
-                            } else {
-                                String::new()
-                            }
-                        })
-                        .unwrap_or_default();
-                    if let Some(tc) = last.tool_calls.iter_mut().find(|t| t.id.as_ref() == tool_call_id) {
-                        if !out_str.is_empty() {
-                            tc.output = SharedString::from(out_str.clone());
+                let out_str = partial_result
+                    .as_ref()
+                    .map(|v| {
+                        let txt = flatten_content_text(v.get("content"));
+                        if !txt.trim().is_empty() {
+                            txt
+                        } else if let Some(s) = v.as_str() {
+                            s.to_string()
+                        } else {
+                            String::new()
                         }
-                        if subagent_sid.is_some() {
-                            tc.subagent_session_id = subagent_sid.clone();
-                        }
+                    })
+                    .unwrap_or_default();
+                self.update_tool_call_in_last_msg(&tool_call_id, false, |tc| {
+                    if !out_str.is_empty() {
+                        tc.output = SharedString::from(out_str.clone());
                     }
-                    for step in &mut last.process_steps {
-                        if let ProcessStep::ToolCall(tc) = step {
-                            if tc.id.as_ref() == tool_call_id {
-                                if !out_str.is_empty() {
-                                    tc.output = SharedString::from(out_str.clone());
-                                }
-                                if subagent_sid.is_some() {
-                                    tc.subagent_session_id = subagent_sid.clone();
-                                }
-                            }
-                        }
+                    if subagent_sid.is_some() {
+                        tc.subagent_session_id = subagent_sid.clone();
                     }
-                }
+                });
             }
             AgentSseEvent::ToolExecutionEnd {
                 tool_call_id,
@@ -6682,42 +6210,15 @@ impl AppState {
                 result,
                 is_error,
             } => {
-                if tool_name == "todo" {
-                    self.todos_from_tool = true;
-                    let updated_from_details = result
-                        .as_ref()
-                        .and_then(|v| v.get("details"))
-                        .and_then(parse_todo_tool_details)
-                        .map(|parsed| {
-                            if !parsed.is_empty() {
-                                self.todos_hidden = false;
-                                self.todos_hidden_session = None;
-                            }
-                            self.set_todos(parsed);
-                        })
-                        .is_some();
-                    if !updated_from_details {
-                        let output_text = result
-                            .as_ref()
-                            .and_then(|v| v.get("content"))
-                            .map(|c| flatten_content_text(Some(c)))
-                            .unwrap_or_default();
-                        if !output_text.is_empty() {
-                            if !output_text.starts_with("No tasks")
-                                && !output_text.starts_with("Cleared ")
-                            {
-                                self.todos_hidden = false;
-                                self.todos_hidden_session = None;
-                            }
-                            apply_todo_tool_output_text(&mut self.todos, &output_text);
-                            self.prune_dismissed_todos();
-                        }
-                    }
-                    if let Some(sid) = self.active_session_id.clone() {
-                        self.sync_active_agent_state(sid, cx);
-                    }
-                }
                 let details_val = result.as_ref().and_then(|v| v.get("details"));
+                if tool_name == "todo" {
+                    let output_text = result
+                        .as_ref()
+                        .and_then(|v| v.get("content"))
+                        .map(|c| flatten_content_text(Some(c)))
+                        .unwrap_or_default();
+                    self.apply_todo_tool_result(details_val, &output_text, cx);
+                }
                 let subagent_sid = extract_subagent_session_id(details_val);
                 if let Some(d) = details_val {
                     if d.get("kind").and_then(Value::as_str) == Some("pi-web-subagent") {
@@ -6794,25 +6295,12 @@ impl AppState {
                             _ => jid.clone(),
                         };
                         self.background_task_runs.retain(|r| r.id != jid);
-                        self.background_task_runs.push(SubagentRunInfo {
-                            id: jid,
-                            kind: "background_task".to_string(),
-                            label,
-                            state: "running".to_string(),
-                            started_at: None,
-                            ended_at: None,
-                            model: None,
-                            thinking: None,
-                            current_tool: Some("bg_run".to_string()),
-                            turn_count: None,
-                            tool_count: None,
-                            progress_text: Some("Running in background…".to_string()),
-                            session_id: None,
-                            source: Some("pi-background".to_string()),
-                            log_path,
-                            output_tail: Vec::new(),
-                            children: Vec::new(),
-                        });
+                        let mut bg = SubagentRunInfo::simple(jid, "background_task", label, "running".into());
+                        bg.current_tool = Some("bg_run".to_string());
+                        bg.progress_text = Some("Running in background…".to_string());
+                        bg.source = Some("pi-background".to_string());
+                        bg.log_path = log_path;
+                        self.background_task_runs.push(bg);
                     }
                 } else if !is_error && tool_name == "bash" {
                     let out_txt = result
@@ -6827,25 +6315,12 @@ impl AppState {
                                 .find_map(|l| l.strip_prefix("log: "))
                                 .map(|s| s.trim().to_string());
                             self.background_task_runs.retain(|r| r.id != jid);
-                            self.background_task_runs.push(SubagentRunInfo {
-                                id: jid.to_string(),
-                                kind: "background_task".to_string(),
-                                label: jid.to_string(),
-                                state: "running".to_string(),
-                                started_at: None,
-                                ended_at: None,
-                                model: None,
-                                thinking: None,
-                                current_tool: Some("bash".to_string()),
-                                turn_count: None,
-                                tool_count: None,
-                                progress_text: Some("Moved to background…".to_string()),
-                                session_id: None,
-                                source: Some("pi-background".to_string()),
-                                log_path,
-                                output_tail: Vec::new(),
-                                children: Vec::new(),
-                            });
+                            let mut bg = SubagentRunInfo::simple(jid.to_string(), "background_task", jid.to_string(), "running".into());
+                            bg.current_tool = Some("bash".to_string());
+                            bg.progress_text = Some("Moved to background…".to_string());
+                            bg.source = Some("pi-background".to_string());
+                            bg.log_path = log_path;
+                            self.background_task_runs.push(bg);
                         }
                     }
                 } else if !is_error && tool_name == "bg_kill" {
@@ -6866,56 +6341,35 @@ impl AppState {
                         }
                     }
                 }
-                if let Some(last) = self.messages.last_mut() {
-                    let extra_diff = if tool_name == "edit" {
-                        build_diff_from_tool(&tool_name, None, details_val)
-                    } else {
-                        None
-                    };
-                    let text = result
-                        .as_ref()
-                        .map(|val| {
-                            let txt = flatten_content_text(val.get("content"));
-                            if !txt.is_empty() {
-                                txt
-                            } else if let Some(s) = val.as_str() {
-                                s.to_string()
-                            } else {
-                                val.to_string()
-                            }
-                        })
-                        .unwrap_or_default();
-                    if let Some(tc) = last.tool_calls.iter_mut().find(|t| t.id.as_ref() == tool_call_id) {
-                        tc.is_running = false;
-                        tc.is_error = is_error;
-                        if tc.diff_patch.is_none() {
-                            tc.diff_patch = extra_diff.clone();
+                let extra_diff = (tool_name == "edit")
+                    .then(|| build_diff_from_tool(&tool_name, None, details_val))
+                    .flatten();
+                let text = result
+                    .as_ref()
+                    .map(|val| {
+                        let txt = flatten_content_text(val.get("content"));
+                        if !txt.is_empty() {
+                            txt
+                        } else if let Some(s) = val.as_str() {
+                            s.to_string()
+                        } else {
+                            val.to_string()
                         }
-                        if subagent_sid.is_some() {
-                            tc.subagent_session_id = subagent_sid.clone();
-                        }
-                        if !text.is_empty() {
-                            tc.output = SharedString::from(text.clone());
-                        }
+                    })
+                    .unwrap_or_default();
+                self.update_tool_call_in_last_msg(&tool_call_id, false, |tc| {
+                    tc.is_running = false;
+                    tc.is_error = is_error;
+                    if tc.diff_patch.is_none() {
+                        tc.diff_patch = extra_diff.clone();
                     }
-                    for step in &mut last.process_steps {
-                        if let ProcessStep::ToolCall(tc) = step {
-                            if tc.id.as_ref() == tool_call_id {
-                                tc.is_running = false;
-                                tc.is_error = is_error;
-                                if tc.diff_patch.is_none() {
-                                    tc.diff_patch = extra_diff.clone();
-                                }
-                                if subagent_sid.is_some() {
-                                    tc.subagent_session_id = subagent_sid.clone();
-                                }
-                                if !text.is_empty() {
-                                    tc.output = SharedString::from(text.clone());
-                                }
-                            }
-                        }
+                    if subagent_sid.is_some() {
+                        tc.subagent_session_id = subagent_sid.clone();
                     }
-                }
+                    if !text.is_empty() {
+                        tc.output = SharedString::from(text.clone());
+                    }
+                });
             }
             AgentSseEvent::ExtensionUiRequest { payload } => {
                 let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
@@ -7055,27 +6509,10 @@ impl AppState {
                     m.is_streaming = false;
                 }
                 let id = self.controller.alloc_msg_id();
-                self.messages.push(ChatMessage {
-                    id,
-                    entry_id: None,
-                    role: MessageRole::System,
-                    model_label: None,
-                    timestamp: current_local_hhmm(),
-                    thinking: SharedString::default(),
-                    process_steps: vec![ProcessStep::Compaction(step)],
-                    process_message_count: 1,
-                    thinking_ms: None,
-                    thinking_expanded: false,
-                    content: String::new(),
-                    tool_calls: Vec::new(),
-                    attachments: Vec::new(),
-                    is_streaming: true,
-                    turn_duration_ms: None,
-                    token_summary: None,
-                    turn_usage: None,
-                    stop_reason: None,
-                    error_message: None,
-                });
+                let mut msg = ChatMessage::simple(id, MessageRole::System, String::new());
+                msg.process_steps = vec![ProcessStep::Compaction(step)];
+                msg.is_streaming = true;
+                self.messages.push(msg);
             }
             AgentSseEvent::CompactionEnd {
                 summary,
@@ -7148,21 +6585,8 @@ impl AppState {
                     }
                 }
             }
-            AgentSseEvent::AutoRetryStart {
-                attempt,
-                max_attempts,
-                error_message: _,
-            } => {
-                if let Some(last) = self.messages.last_mut() {
-                    if last.role == MessageRole::Assistant {
-                        if let Some(prev_err) = last.error_message.take() {
-                            last.process_steps.push(ProcessStep::Thinking(
-                                SharedString::from(format!("⚠️ {prev_err}")),
-                            ));
-                            last.stop_reason = None;
-                        }
-                    }
-                }
+            AgentSseEvent::AutoRetryStart { attempt, max_attempts, .. } => {
+                self.archive_last_assistant_error();
                 let att = attempt.unwrap_or(1);
                 let progress = match max_attempts {
                     Some(max) => format!("{att}/{max}"),
@@ -7170,29 +6594,16 @@ impl AppState {
                 };
                 self.retry_status = Some(SharedString::from(progress));
             }
-            AgentSseEvent::AutoRetryEnd {
-                success,
-                final_error,
-                error_message,
-            } => {
+            AgentSseEvent::AutoRetryEnd { success, final_error, error_message } => {
                 self.retry_status = None;
-        self.continuing_msg_id = None;
-        self.continuing_prefix_text.clear();
+                self.continuing_msg_id = None;
+                self.continuing_prefix_text.clear();
                 if success == Some(false) {
                     if let Some(err) = final_error.or(error_message).filter(|s| !s.trim().is_empty()) {
                         self.record_assistant_error(err);
                     }
                 } else if success == Some(true) {
-                    if let Some(last) = self.messages.last_mut() {
-                        if last.role == MessageRole::Assistant {
-                            if let Some(prev_err) = last.error_message.take() {
-                                last.process_steps.push(ProcessStep::Thinking(
-                                    SharedString::from(format!("⚠️ {prev_err}")),
-                                ));
-                                last.stop_reason = None;
-                            }
-                        }
-                    }
+                    self.archive_last_assistant_error();
                 }
             }
             AgentSseEvent::PromptError { error_message }
@@ -7259,21 +6670,6 @@ impl AppState {
                 self.dialog_queue.push(req);
             }
         }
-    }
-
-    /// The tool name of the most recent unfinished `ask_user_question` call, if any.
-    fn awaiting_ask_user_question(&self) -> bool {
-        self.messages
-            .iter()
-            .rev()
-            .find_map(|m| {
-                m.tool_calls
-                    .iter()
-                    .rev()
-                    .find(|tc| tc.name.as_ref() == "ask_user_question")
-                    .map(|tc| tc.is_running)
-            })
-            .unwrap_or(false)
     }
 
     pub fn complete_pending_ui_request(&mut self, cx: &mut Context<Self>) {
@@ -7562,28 +6958,11 @@ impl AppState {
             }
         }
         let id = self.controller.alloc_msg_id();
-        let model_label = self.selected_model.as_ref().map(ModelInfo::display_label);
-        self.messages.push(ChatMessage {
-            id,
-            entry_id: None,
-            role: MessageRole::Assistant,
-            model_label,
-            timestamp: current_local_hhmm(),
-            thinking: SharedString::default(),
-            process_steps: Vec::new(),
-            process_message_count: 1,
-            thinking_ms: None,
-            thinking_expanded: false,
-            content: String::new(),
-            tool_calls: Vec::new(),
-            attachments: Vec::new(),
-            is_streaming: false,
-            turn_duration_ms: None,
-            token_summary: None,
-            turn_usage: None,
-            stop_reason: Some(SharedString::from("error")),
-            error_message: Some(SharedString::from(err)),
-        });
+        let mut msg = ChatMessage::simple(id, MessageRole::Assistant, String::new());
+        msg.model_label = self.selected_model.as_ref().map(ModelInfo::display_label);
+        msg.stop_reason = Some(SharedString::from("error"));
+        msg.error_message = Some(SharedString::from(err));
+        self.messages.push(msg);
     }
 
     pub fn rename_session_by_id(&mut self, id: String, new_name: String, cx: &mut Context<Self>) {
@@ -7646,50 +7025,7 @@ impl AppState {
     }
 
     pub fn fork_session_by_id(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.forking_entry_id.is_some() {
-            return;
-        }
-        if !self.sidecar_connected {
-            self.forking_entry_id = Some("__session__".to_string());
-            cx.notify();
-            if let Ok((new_id, _path)) =
-                crate::client::local_store::fork_session_local(&id, None)
-            {
-                let scanned = scan_local_sessions(&pi_sessions_root());
-                if !scanned.is_empty() {
-                    self.sessions = scanned;
-                    self.sync_archived_flags();
-                }
-                self.select_session(new_id, cx);
-                let msg = crate::i18n::tr(self.locale, "toast.sessionForked");
-                self.show_success_toast(msg, cx);
-            }
-            self.forking_entry_id = None;
-            cx.notify();
-            return;
-        }
-        self.forking_entry_id = Some("__session__".to_string());
-        cx.notify();
-        let client = self.client.clone();
-        let entity = cx.entity().clone();
-        cx.spawn(async move |_, cx| {
-            let res = client.fork_session(&id, "").await;
-            let _ = entity.update(cx, |this, cx| {
-                this.forking_entry_id = None;
-                if let Ok(val) = res {
-                    this.refresh_from_sidecar(cx);
-                    if let Some(new_id) = val.get("session").and_then(|s| s.get("id")).and_then(Value::as_str) {
-                        this.select_session(new_id.to_string(), cx);
-                        let msg = crate::i18n::tr(this.locale, "toast.sessionForked");
-                        this.show_success_toast(msg, cx);
-                    }
-                } else if let Err(err) = res {
-                    this.show_error_toast(err.to_string(), cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.fork_session_impl(id, None, cx);
     }
 
     #[allow(dead_code)]
@@ -7745,11 +7081,23 @@ impl AppState {
         cx.notify();
     }
 
+    fn fire_agent_cmd(&self, cmd: Value, cx: &mut Context<Self>) {
+        if self.sidecar_connected {
+            if let Some(sid) = self.active_session_id.clone() {
+                let client = self.client.clone();
+                cx.spawn(async move |_, _| {
+                    let _ = client.send_agent_command(&sid, cmd).await;
+                })
+                .detach();
+            }
+        }
+    }
+
     pub fn set_tool_preset_choice(&mut self, preset: ToolPreset, cx: &mut Context<Self>) {
         self.tool_preset = preset;
         let tools = preset.tool_names();
-        if let Some(sid) = self.active_session_id.clone() {
-            if self.sidecar_connected {
+        if self.sidecar_connected {
+            if let Some(sid) = self.active_session_id.clone() {
                 let client = self.client.clone();
                 cx.spawn(async move |_, _| {
                     let _ = client.set_session_tools(&sid, &tools).await;
@@ -7762,91 +7110,46 @@ impl AppState {
 
     pub fn set_auto_compaction(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.auto_compaction = enabled;
-        if let Some(sid) = self.active_session_id.clone() {
-            if self.sidecar_connected {
-                let client = self.client.clone();
-                cx.spawn(async move |_, _| {
-                    let _ = client
-                        .send_agent_command(&sid, json!({ "type": "set_auto_compaction", "enabled": enabled }))
-                        .await;
-                })
-                .detach();
-            }
-        }
+        self.fire_agent_cmd(json!({ "type": "set_auto_compaction", "enabled": enabled }), cx);
         cx.notify();
     }
 
     pub fn set_auto_retry(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.auto_retry = enabled;
-        if let Some(sid) = self.active_session_id.clone() {
-            if self.sidecar_connected {
-                let client = self.client.clone();
-                cx.spawn(async move |_, _| {
-                    let _ = client
-                        .send_agent_command(&sid, json!({ "type": "set_auto_retry", "enabled": enabled }))
-                        .await;
-                })
-                .detach();
-            }
-        }
+        self.fire_agent_cmd(json!({ "type": "set_auto_retry", "enabled": enabled }), cx);
         cx.notify();
     }
 
     pub fn set_steering_mode(&mut self, mode: SteeringMode, cx: &mut Context<Self>) {
         self.steering_mode = mode;
-        if let Some(sid) = self.active_session_id.clone() {
-            if self.sidecar_connected {
-                let client = self.client.clone();
-                let m = mode.as_str();
-                cx.spawn(async move |_, _| {
-                    let _ = client
-                        .send_agent_command(&sid, json!({ "type": "set_steering_mode", "mode": m }))
-                        .await;
-                })
-                .detach();
-            }
-        }
+        self.fire_agent_cmd(json!({ "type": "set_steering_mode", "mode": mode.as_str() }), cx);
         cx.notify();
     }
 
     pub fn set_follow_up_mode(&mut self, mode: SteeringMode, cx: &mut Context<Self>) {
         self.follow_up_mode = mode;
-        if let Some(sid) = self.active_session_id.clone() {
-            if self.sidecar_connected {
-                let client = self.client.clone();
-                let m = mode.as_str();
-                cx.spawn(async move |_, _| {
-                    let _ = client
-                        .send_agent_command(&sid, json!({ "type": "set_follow_up_mode", "mode": m }))
-                        .await;
-                })
-                .detach();
-            }
-        }
+        self.fire_agent_cmd(json!({ "type": "set_follow_up_mode", "mode": mode.as_str() }), cx);
         cx.notify();
     }
 
     pub fn trigger_compact(&mut self, cx: &mut Context<Self>) {
-        if let Some(sid) = self.active_session_id.clone() {
-            if self.sidecar_connected {
-                self.is_compacting = true;
-                let client = self.client.clone();
-                let entity = cx.entity().clone();
-                cx.spawn(async move |_, cx| {
-                    let res = client.send_agent_command(&sid, json!({ "type": "compact" })).await;
-                    if let Err(err) = res {
-                        let _ = entity.update(cx, |this, cx| {
-                            this.is_compacting = false;
-                            this.status_banner = None;
-                            this.show_error_toast(format!("Compaction failed: {err}"), cx);
-                        });
-                    }
-                })
-                .detach();
-            }
-            self.status_banner = Some(SharedString::from("Compacting session context..."));
-            cx.notify();
+        let Some(sid) = self.active_session_id.clone() else { return; };
+        if self.sidecar_connected {
+            self.is_compacting = true;
+            let (client, entity) = (self.client.clone(), cx.entity().clone());
+            cx.spawn(async move |_, cx| {
+                if let Err(err) = client.send_agent_command(&sid, json!({ "type": "compact" })).await {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.is_compacting = false;
+                        this.status_banner = None;
+                        this.show_error_toast(format!("Compaction failed: {err}"), cx);
+                    });
+                }
+            })
+            .detach();
         }
+        self.status_banner = Some(SharedString::from("Compacting session context..."));
+        cx.notify();
     }
 
     /// Built-in slash command dispatch aligned with hooks/useAgentSession.ts
@@ -7986,10 +7289,6 @@ impl AppState {
         self.dispatch_single_prompt_with_attachments(text, images, cx);
     }
 
-    fn dispatch_single_prompt(&mut self, text: String, cx: &mut Context<Self>) {
-        self.dispatch_single_prompt_with_attachments(text, Vec::new(), cx);
-    }
-
     fn dispatch_single_prompt_with_attachments(
         &mut self,
         text: String,
@@ -8009,27 +7308,9 @@ impl AppState {
         self.controller.send_in_flight = true;
 
         let msg_id = self.controller.alloc_msg_id();
-        self.messages.push(ChatMessage {
-            id: msg_id,
-            entry_id: None,
-            role: MessageRole::User,
-            model_label: None,
-            timestamp: current_local_hhmm(),
-            thinking: SharedString::default(),
-            process_steps: Vec::new(),
-            process_message_count: 1,
-            thinking_ms: None,
-            thinking_expanded: false,
-            content: text.clone(),
-            tool_calls: Vec::new(),
-            attachments: attachments.clone(),
-            is_streaming: false,
-            turn_duration_ms: None,
-            token_summary: None,
-            turn_usage: None,
-            stop_reason: None,
-            error_message: None,
-        });
+        let mut user_msg = ChatMessage::simple(msg_id, MessageRole::User, text.clone());
+        user_msg.attachments = attachments.clone();
+        self.messages.push(user_msg);
 
         let text = if let Some(cred_block) =
             crate::client::workspace_extras::auto_discover_prompt_block()
@@ -8075,27 +7356,11 @@ impl AppState {
         let entity = cx.entity().clone();
         self.is_agent_running = true;
         let pending_reply_id = self.controller.alloc_msg_id();
-        self.messages.push(ChatMessage {
-            id: pending_reply_id,
-            entry_id: None,
-            role: MessageRole::Assistant,
-            model_label: self.selected_model.as_ref().map(ModelInfo::display_label),
-            timestamp: SharedString::from("sending"),
-            thinking: SharedString::default(),
-            process_steps: Vec::new(),
-            process_message_count: 1,
-            thinking_ms: None,
-            thinking_expanded: false,
-            content: String::new(),
-            tool_calls: Vec::new(),
-            attachments: Vec::new(),
-            is_streaming: true,
-            turn_duration_ms: None,
-            token_summary: None,
-            turn_usage: None,
-            stop_reason: None,
-            error_message: None,
-        });
+        let mut reply_msg = ChatMessage::simple(pending_reply_id, MessageRole::Assistant, String::new());
+        reply_msg.model_label = self.selected_model.as_ref().map(ModelInfo::display_label);
+        reply_msg.timestamp = SharedString::from("sending");
+        reply_msg.is_streaming = true;
+        self.messages.push(reply_msg);
         cx.notify();
 
         let images_payload: Vec<Value> = attachments
