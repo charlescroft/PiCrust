@@ -1319,1213 +1319,464 @@ pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, 
         );
     }
 
+    // Declarative helpers for Antigravity settings groups
+    let agy_opts = |pairs: &[(&str, &str)]| -> Vec<(SharedString, SharedString)> {
+        pairs.iter().map(|(k, v)| (SharedString::from((*k).to_string()), SharedString::from((*v).to_string()))).collect()
+    };
+    let agy_switch = |title: &'static str,
+                      desc: &'static str,
+                      default: bool,
+                      read: fn(&crate::client::types::AgyLinkSettings) -> bool,
+                      cmd_prefix: &'static str| {
+        let (ar, aw) = (app_state.clone(), app_state.clone());
+        SettingItem::new(
+            title,
+            SettingField::switch(
+                move |cx: &App| ar.read(cx).agy_link_state.as_ref().map(|s| read(&s.settings)).unwrap_or(default),
+                move |val: bool, cx: &mut App| {
+                    let cmd = format!("{cmd_prefix} {}", if val { "on" } else { "off" });
+                    aw.update(cx, |s, cx| s.send_agy_command(cmd, cx));
+                },
+            ),
+        )
+        .description(desc)
+    };
+    let agy_dropdown = |title: &'static str,
+                        desc: SharedString,
+                        options: Vec<(SharedString, SharedString)>,
+                        read: fn(&crate::client::types::AgyLinkSettings) -> SharedString,
+                        default: &'static str,
+                        cmd_prefix: &'static str| {
+        let (ar, aw) = (app_state.clone(), app_state.clone());
+        SettingItem::new(
+            title,
+            SettingField::dropdown(
+                options,
+                move |cx: &App| {
+                    ar.read(cx)
+                        .agy_link_state
+                        .as_ref()
+                        .map(|s| read(&s.settings))
+                        .unwrap_or_else(|| SharedString::from(default))
+                },
+                move |val: SharedString, cx: &mut App| {
+                    aw.update(cx, |s, cx| s.send_agy_command(format!("{cmd_prefix} {val}"), cx));
+                },
+            )
+            .w(SETTINGS_DROPDOWN_W),
+        )
+        .description(desc)
+    };
+    let agy_switch_with_btn = |title: &'static str,
+                               desc: &'static str,
+                               btn_id: &'static str,
+                               btn_label: &'static str,
+                               btn_tip: Option<&'static str>,
+                               btn_cmd: &'static str,
+                               sw_id: &'static str,
+                               read: fn(&crate::client::types::AgyLinkSettings) -> bool,
+                               sw_cmd_prefix: &'static str| {
+        let (ar, aw) = (app_state.clone(), app_state.clone());
+        SettingItem::new(
+            title,
+            SettingField::render(move |_, _, cx| {
+                let on = ar.read(cx).agy_link_state.as_ref().map(|s| read(&s.settings)).unwrap_or(false);
+                let (app_sw, app_btn) = (aw.clone(), aw.clone());
+                let mut btn = Button::new(btn_id).outline().small().label(btn_label).on_click(move |_, _, cx| {
+                    app_btn.update(cx, |s, cx| s.send_agy_command(btn_cmd.to_string(), cx));
+                });
+                if let Some(tip) = btn_tip {
+                    btn = btn.tooltip(tip);
+                }
+                h_flex().items_center().gap_2().child(btn).child(
+                    Switch::new(sw_id).checked(on).on_click(move |val, _, cx| {
+                        let cmd = format!("{sw_cmd_prefix} {}", if *val { "on" } else { "off" });
+                        app_sw.update(cx, |s, cx| s.send_agy_command(cmd, cx));
+                    }),
+                )
+            }),
+        )
+        .description(desc)
+    };
+    let agy_text_input = |title: &'static str,
+                          desc: &'static str,
+                          key: &'static str,
+                          placeholder: &'static str,
+                          read: fn(&crate::client::types::AgyLinkSettings) -> String,
+                          cmd_prefix: &'static str,
+                          empty_arg: &'static str| {
+        let (ar, aw) = (app_state.clone(), app_state.clone());
+        SettingItem::new(
+            title,
+            SettingField::render(move |_, window, cx| {
+                struct AgyTextFieldState {
+                    input: Entity<InputState>,
+                    last_synced: String,
+                    _sub: gpui_kit::Subscription,
+                }
+                let current_val = ar.read(cx).agy_link_state.as_ref().map(|s| read(&s.settings)).unwrap_or_default();
+                let state_entity = window.use_keyed_state(SharedString::from(key), cx, {
+                    let initial = current_val.clone();
+                    let app_w = aw.clone();
+                    move |window, cx| {
+                        let input = cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()).placeholder(placeholder));
+                        let _sub = cx.subscribe(&input, move |_, inp, ev: &InputEvent, cx| {
+                            if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                                let val = inp.read(cx).value().trim().to_string();
+                                let arg = if val.is_empty() { empty_arg } else { val.as_str() };
+                                app_w.update(cx, |s, cx| s.send_agy_command(format!("{cmd_prefix} {arg}"), cx));
+                            }
+                        });
+                        AgyTextFieldState { input, last_synced: initial, _sub }
+                    }
+                });
+                state_entity.update(cx, |st, cx| {
+                    if !st.input.read(cx).focus_handle(cx).is_focused(window) && st.last_synced != current_val {
+                        st.last_synced = current_val.clone();
+                        st.input.update(cx, |inp, cx| inp.set_value(current_val.clone(), window, cx));
+                    }
+                });
+                let inp_entity = state_entity.read(cx).input.clone();
+                Input::new(&inp_entity).small().w(SETTINGS_DROPDOWN_W)
+            }),
+        )
+        .description(desc)
+    };
+
     // 2. Auto-Switch & Pool Rotation
-    let app_mode_r = app_state.clone();
-    let app_mode_w = app_state.clone();
-    let app_fb_r = app_state.clone();
-    let app_fb_w = app_state.clone();
-    let app_wu_r = app_state.clone();
-    let app_wu_w = app_state.clone();
-
-    let mode_options = vec![
-        (SharedString::from("sequential"), SharedString::from("Sequential (Primary + Fallback)")),
-        (SharedString::from("round-robin"), SharedString::from("Round-Robin (Load Balance)")),
-    ];
-
     let rotation_group = SettingGroup::new()
         .title("Auto-Switch & Pool Rotation")
-        .item(
-            SettingItem::new(
-                "Pool Rotation Mode",
-                SettingField::dropdown(
-                    mode_options,
-                    move |cx: &App| {
-                        let m = app_mode_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.mode.as_str())
-                            .unwrap_or("sequential");
-                        SharedString::from(m.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_mode_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy mode {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Sequential sticks to primary until 429/quota depletion; Round-Robin rotates across ready accounts."),
-        )
-        .item(
-            SettingItem::new(
-                "Auto Fallback Model",
-                SettingField::switch(
-                    move |cx: &App| {
-                        app_fb_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.auto_fallback_model)
-                            .unwrap_or(false)
-                    },
-                    move |val: bool, cx: &mut App| {
-                        let cmd = if val { "/agy auto-fallback on" } else { "/agy auto-fallback off" };
-                        app_fb_w.update(cx, |s, cx| s.send_agy_command(cmd.to_string(), cx));
-                    },
-                ),
-            )
-            .description("Automatically fall back to an available lower-tier model when the active model is exhausted."),
-        )
-        .item(
-            SettingItem::new(
-                "Auto 7-Day Quota Warmup",
-                SettingField::render(move |_, _, cx| {
-                    let on = app_wu_r
-                        .read(cx)
-                        .agy_link_state
-                        .as_ref()
-                        .map(|s| s.settings.auto_warmup)
-                        .unwrap_or(false);
-                    let app_sw = app_wu_w.clone();
-                    let app_run = app_wu_w.clone();
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("agy-warmup-run-now")
-                                .outline()
-                                .small()
-                                .label("Run Now")
-                                .tooltip("Trigger a manual warmup probe across accounts (/agy warmup run)")
-                                .on_click(move |_, _, cx| {
-                                    app_run.update(cx, |s, cx| {
-                                        s.send_agy_command("/agy warmup run".to_string(), cx);
-                                    });
-                                }),
-                        )
-                        .child(
-                            Switch::new("agy-warmup-switch")
-                                .checked(on)
-                                .on_click(move |val, _, cx| {
-                                    let cmd = if *val { "/agy warmup on" } else { "/agy warmup off" };
-                                    app_sw.update(cx, |s, cx| s.send_agy_command(cmd.to_string(), cx));
-                                }),
-                        )
-                }),
-            )
-            .description("Send a minimal probe on cold start or reset window to activate the upstream quota timer."),
-        )
-        .item({
-            let app_ww_r = app_state.clone();
-            let app_ww_w = app_state.clone();
-            let ww_options = vec![
-                (SharedString::from("weekly"), SharedString::from("Weekly (7d)")),
-                (SharedString::from("5h"), SharedString::from("5-Hour Window")),
-                (SharedString::from("both"), SharedString::from("Both (Weekly + 5h)")),
-            ];
-            SettingItem::new(
-                "Warmup Windows",
-                SettingField::dropdown(
-                    ww_options,
-                    move |cx: &App| {
-                        let w = app_ww_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.warmup_windows.as_str())
-                            .unwrap_or("weekly");
-                        SharedString::from(if w.is_empty() { "weekly" } else { w }.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_ww_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy warmup windows {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Which quota windows automatic warmup probes should target.")
-        })
-        .item({
-            let app_wi_r = app_state.clone();
-            let app_wi_w = app_state.clone();
-            let wi_options = vec![
-                (SharedString::from("off"), SharedString::from("Off")),
-                (SharedString::from("4"), SharedString::from("Every 4h")),
-                (SharedString::from("6"), SharedString::from("Every 6h")),
-                (SharedString::from("8"), SharedString::from("Every 8h")),
-                (SharedString::from("12"), SharedString::from("Every 12h")),
-                (SharedString::from("24"), SharedString::from("Every 24h")),
-            ];
-            SettingItem::new(
-                "Warmup Fixed Interval",
-                SettingField::dropdown(
-                    wi_options,
-                    move |cx: &App| {
-                        let hrs = app_wi_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.warmup_interval_hours)
-                            .unwrap_or(0);
-                        SharedString::from(if hrs == 0 { "off".to_string() } else { hrs.to_string() })
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_wi_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy warmup interval {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Optional periodic warmup interval in hours (4–168h, or Off).")
-        })
-        .item({
-            let app_wp_r = app_state.clone();
-            let app_wp_w = app_state.clone();
-            let wp_options = vec![
-                (SharedString::from("0"), SharedString::from("Unlimited")),
-                (SharedString::from("4"), SharedString::from("4 probes")),
-                (SharedString::from("8"), SharedString::from("8 probes")),
-                (SharedString::from("12"), SharedString::from("12 probes")),
-                (SharedString::from("24"), SharedString::from("24 probes")),
-                (SharedString::from("50"), SharedString::from("50 probes")),
-            ];
-            SettingItem::new(
-                "Warmup Max Probes / Run",
-                SettingField::dropdown(
-                    wp_options,
-                    move |cx: &App| {
-                        let n = app_wp_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.warmup_max_probes_per_run)
-                            .unwrap_or(12);
-                        SharedString::from(n.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_wp_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy warmup max-probes {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Maximum number of warmup probes sent in a single sweep (0 = unlimited).")
-        })
-        .item({
-            let app_wd_r = app_state.clone();
-            let app_wd_w = app_state.clone();
-            SettingItem::new(
-                "Warmup Daily Time (HH:MM)",
-                SettingField::render(move |_, window, cx| {
-                    let current_val = app_wd_r
-                        .read(cx)
-                        .agy_link_state
-                        .as_ref()
-                        .map(|s| s.settings.warmup_daily_time.clone())
-                        .unwrap_or_default();
-
-                    struct AgyWarmupDailyState {
-                        input: Entity<InputState>,
-                        last_synced: String,
-                        _sub: gpui_kit::Subscription,
-                    }
-
-                    let state_entity = window.use_keyed_state(
-                        SharedString::from("agy-warmup-daily-input"),
-                        cx,
-                        {
-                            let initial = current_val.clone();
-                            let app_w = app_wd_w.clone();
-                            move |window, cx| {
-                                let input = cx.new(|cx| {
-                                    InputState::new(window, cx)
-                                        .default_value(initial.clone())
-                                        .placeholder("08:30 (leave empty for off)")
-                                });
-                                let _sub = cx.subscribe(&input, move |_st, inp, ev: &InputEvent, cx| {
-                                    if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                                        let val = inp.read(cx).value().trim().to_string();
-                                        let cmd = if val.is_empty() {
-                                            "/agy warmup daily off".to_string()
-                                        } else {
-                                            format!("/agy warmup daily {val}")
-                                        };
-                                        app_w.update(cx, |s, cx| s.send_agy_command(cmd, cx));
-                                    }
-                                });
-                                AgyWarmupDailyState {
-                                    input,
-                                    last_synced: initial,
-                                    _sub,
-                                }
-                            }
-                        },
-                    );
-
-                    state_entity.update(cx, |st, cx| {
-                        let is_focused = st.input.read(cx).focus_handle(cx).is_focused(window);
-                        if !is_focused && st.last_synced != current_val {
-                            st.last_synced = current_val.clone();
-                            st.input.update(cx, |inp, cx| {
-                                inp.set_value(current_val.clone(), window, cx);
-                            });
-                        }
-                    });
-
-                    let inp_entity = state_entity.read(cx).input.clone();
-                    Input::new(&inp_entity).small().w(SETTINGS_DROPDOWN_W)
-                }),
-            )
-            .description("Optional 24-hour daily warmup schedule (e.g. 08:30). Clear to disable.")
-        })
-        .item({
-            let app_wt_r = app_state.clone();
-            let app_wt_w = app_state.clone();
-            SettingItem::new(
-                "Warmup Timezone (IANA)",
-                SettingField::render(move |_, window, cx| {
-                    let current_val = app_wt_r
-                        .read(cx)
-                        .agy_link_state
-                        .as_ref()
-                        .map(|s| s.settings.warmup_timezone.clone())
-                        .unwrap_or_default();
-
-                    struct AgyWarmupTzState {
-                        input: Entity<InputState>,
-                        last_synced: String,
-                        _sub: gpui_kit::Subscription,
-                    }
-
-                    let state_entity = window.use_keyed_state(
-                        SharedString::from("agy-warmup-tz-input"),
-                        cx,
-                        {
-                            let initial = current_val.clone();
-                            let app_w = app_wt_w.clone();
-                            move |window, cx| {
-                                let input = cx.new(|cx| {
-                                    InputState::new(window, cx)
-                                        .default_value(initial.clone())
-                                        .placeholder("Asia/Shanghai (empty = local)")
-                                });
-                                let _sub = cx.subscribe(&input, move |_st, inp, ev: &InputEvent, cx| {
-                                    if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                                        let val = inp.read(cx).value().trim().to_string();
-                                        let cmd = if val.is_empty() {
-                                            "/agy warmup timezone local".to_string()
-                                        } else {
-                                            format!("/agy warmup timezone {val}")
-                                        };
-                                        app_w.update(cx, |s, cx| s.send_agy_command(cmd, cx));
-                                    }
-                                });
-                                AgyWarmupTzState {
-                                    input,
-                                    last_synced: initial,
-                                    _sub,
-                                }
-                            }
-                        },
-                    );
-
-                    state_entity.update(cx, |st, cx| {
-                        let is_focused = st.input.read(cx).focus_handle(cx).is_focused(window);
-                        if !is_focused && st.last_synced != current_val {
-                            st.last_synced = current_val.clone();
-                            st.input.update(cx, |inp, cx| {
-                                inp.set_value(current_val.clone(), window, cx);
-                            });
-                        }
-                    });
-
-                    let inp_entity = state_entity.read(cx).input.clone();
-                    Input::new(&inp_entity).small().w(SETTINGS_DROPDOWN_W)
-                }),
-            )
-            .description("Optional IANA timezone for daily warmup (e.g. Asia/Shanghai, UTC). Empty uses local timezone.")
-        });
+        .item(agy_dropdown(
+            "Pool Rotation Mode",
+            "Sequential sticks to primary until 429/quota depletion; Round-Robin rotates across ready accounts.".into(),
+            agy_opts(&[("sequential", "Sequential (Primary + Fallback)"), ("round-robin", "Round-Robin (Load Balance)")]),
+            |s| SharedString::from(s.mode.clone()),
+            "sequential",
+            "/agy mode",
+        ))
+        .item(agy_switch(
+            "Auto Fallback Model",
+            "Automatically fall back to an available lower-tier model when the active model is exhausted.",
+            false,
+            |s| s.auto_fallback_model,
+            "/agy auto-fallback",
+        ))
+        .item(agy_switch_with_btn(
+            "Auto 7-Day Quota Warmup",
+            "Send a minimal probe on cold start or reset window to activate the upstream quota timer.",
+            "agy-warmup-run-now",
+            "Run Now",
+            Some("Trigger a manual warmup probe across accounts (/agy warmup run)"),
+            "/agy warmup run",
+            "agy-warmup-switch",
+            |s| s.auto_warmup,
+            "/agy warmup",
+        ))
+        .item(agy_dropdown(
+            "Warmup Windows",
+            "Which quota windows automatic warmup probes should target.".into(),
+            agy_opts(&[("weekly", "Weekly (7d)"), ("5h", "5-Hour Window"), ("both", "Both (Weekly + 5h)")]),
+            |s| SharedString::from(if s.warmup_windows.is_empty() { "weekly" } else { s.warmup_windows.as_str() }.to_string()),
+            "weekly",
+            "/agy warmup windows",
+        ))
+        .item(agy_dropdown(
+            "Warmup Fixed Interval",
+            "Optional periodic warmup interval in hours (4–168h, or Off).".into(),
+            agy_opts(&[("off", "Off"), ("4", "Every 4h"), ("6", "Every 6h"), ("8", "Every 8h"), ("12", "Every 12h"), ("24", "Every 24h")]),
+            |s| SharedString::from(if s.warmup_interval_hours == 0 { "off".into() } else { s.warmup_interval_hours.to_string() }),
+            "off",
+            "/agy warmup interval",
+        ))
+        .item(agy_dropdown(
+            "Warmup Max Probes / Run",
+            "Maximum number of warmup probes sent in a single sweep (0 = unlimited).".into(),
+            agy_opts(&[("0", "Unlimited"), ("4", "4 probes"), ("8", "8 probes"), ("12", "12 probes"), ("24", "24 probes"), ("50", "50 probes")]),
+            |s| SharedString::from(s.warmup_max_probes_per_run.to_string()),
+            "12",
+            "/agy warmup max-probes",
+        ))
+        .item(agy_text_input(
+            "Warmup Daily Time (HH:MM)",
+            "Optional 24-hour daily warmup schedule (e.g. 08:30). Clear to disable.",
+            "agy-warmup-daily-input",
+            "08:30 (leave empty for off)",
+            |s| s.warmup_daily_time.clone(),
+            "/agy warmup daily",
+            "off",
+        ))
+        .item(agy_text_input(
+            "Warmup Timezone (IANA)",
+            "Optional IANA timezone for daily warmup (e.g. Asia/Shanghai, UTC). Empty uses local timezone.",
+            "agy-warmup-tz-input",
+            "Asia/Shanghai (empty = local)",
+            |s| s.warmup_timezone.clone(),
+            "/agy warmup timezone",
+            "local",
+        ));
 
     // 3. Model Display & Thinking
-    let app_pw_r = app_state.clone();
-    let app_pw_w = app_state.clone();
-    let app_eff_r = app_state.clone();
-    let app_eff_w = app_state.clone();
-
-    let effort_options = vec![
-        (SharedString::from("default"), SharedString::from("Model Default")),
-        (SharedString::from("low"), SharedString::from("Low")),
-        (SharedString::from("medium"), SharedString::from("Medium")),
-        (SharedString::from("high"), SharedString::from("High")),
-    ];
-
     let model_group = SettingGroup::new()
         .title("Model Display & Thinking")
-        .item(
-            SettingItem::new(
-                "Pool-Wide Model Catalog",
-                SettingField::switch(
-                    move |cx: &App| {
-                        app_pw_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.pool_wide_catalog)
-                            .unwrap_or(false)
-                    },
-                    move |val: bool, cx: &mut App| {
-                        let cmd = if val { "/agy pool-wide on" } else { "/agy pool-wide off" };
-                        app_pw_w.update(cx, |s, cx| s.send_agy_command(cmd.to_string(), cx));
-                    },
-                ),
-            )
-            .description("Show the union of models supported by all enabled pool accounts in the model picker."),
-        )
-        .item(
-            SettingItem::new(
-                "Default Thinking Effort",
-                SettingField::dropdown(
-                    effort_options,
-                    move |cx: &App| {
-                        let eff = app_eff_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.default_effort.as_str())
-                            .unwrap_or("");
-                        SharedString::from(if eff.is_empty() { "default" } else { eff }.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_eff_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy effort {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Default reasoning effort level passed to effort-capable Antigravity models."),
-        );
+        .item(agy_switch(
+            "Pool-Wide Model Catalog",
+            "Show the union of models supported by all enabled pool accounts in the model picker.",
+            false,
+            |s| s.pool_wide_catalog,
+            "/agy pool-wide",
+        ))
+        .item(agy_dropdown(
+            "Default Thinking Effort",
+            "Default reasoning effort level passed to effort-capable Antigravity models.".into(),
+            agy_opts(&[("default", "Model Default"), ("low", "Low"), ("medium", "Medium"), ("high", "High")]),
+            |s| SharedString::from(if s.default_effort.is_empty() { "default" } else { s.default_effort.as_str() }.to_string()),
+            "default",
+            "/agy effort",
+        ));
 
-    let visibility_models = agy_state
-        .as_ref()
-        .map(|s| s.available_models.clone())
-        .unwrap_or_default();
-    let hidden_models_snapshot = agy_state
-        .as_ref()
-        .map(|s| s.settings.hidden_models.clone())
-        .unwrap_or_default();
+    let visibility_models = agy_state.as_ref().map(|s| s.available_models.clone()).unwrap_or_default();
+    let hidden_models_snapshot = agy_state.as_ref().map(|s| s.settings.hidden_models.clone()).unwrap_or_default();
     let app_hm_w = app_state.clone();
-
-    let visibility_group = SettingGroup::new()
-        .title("Model Visibility")
-        .item(SettingItem::render(move |_, _, cx| {
-            let models = visibility_models.clone();
-            let hidden = hidden_models_snapshot.clone();
-            let app_hm_w = app_hm_w.clone();
-
-            v_flex()
-                .w_full()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border)
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .bg(cx.theme().muted)
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(div().flex_1().child("Model ID"))
-                        .child(div().w(px(84.)).child("Status"))
-                        .child(div().w(px(64.)).text_right().child("Visible")),
-                )
-                .child(
-                    v_flex()
-                        .id("agy-model-visibility-table")
-                        .w_full()
-                        .when(models.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .px_3()
-                                    .py_4()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("No models discovered yet. Refresh the account pool above."),
-                            )
-                        })
-                        .children(models.into_iter().enumerate().map(|(idx, model_id)| {
-                            let is_hidden = hidden.iter().any(|h| h == &model_id);
-                            let mid_write = model_id.clone();
-                            let app_hm_w = app_hm_w.clone();
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .px_3()
-                                .py_2()
-                                .when(idx > 0, |el| el.border_t_1().border_color(cx.theme().border))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(cx.theme().foreground)
-                                        .child(model_id),
-                                )
-                                .child(
-                                    h_flex().w(px(84.)).items_center().child(if is_hidden {
-                                        Tag::secondary().small().child("Hidden").into_any_element()
-                                    } else {
-                                        Tag::primary().small().child("Shown").into_any_element()
-                                    }),
-                                )
-                                .child(
-                                    h_flex().w(px(64.)).justify_end().child(
-                                        Switch::new(("settings-agy-vis-sw", idx))
-                                            .checked(!is_hidden)
-                                            .on_click(move |visible, _, cx| {
-                                                let mid = mid_write.clone();
-                                                app_hm_w.update(cx, |s, cx| {
-                                                    let mut list = s
-                                                        .agy_link_state
-                                                        .as_ref()
-                                                        .map(|st| st.settings.hidden_models.clone())
-                                                        .unwrap_or_default();
-                                                    if *visible {
-                                                        list.retain(|h| h != &mid);
-                                                    } else if !list.iter().any(|h| h == &mid) {
-                                                        list.push(mid);
-                                                    }
-                                                    if let Some(st) = s.agy_link_state.as_mut() {
-                                                        st.settings.hidden_models = list.clone();
-                                                    }
-                                                    s.sync_agy_selected_model_visibility(cx);
-                                                    let arg = if list.is_empty() {
-                                                        "clear".to_string()
-                                                    } else {
-                                                        list.join(",")
-                                                    };
-                                                    s.send_agy_command(format!("/agy hidden-models {arg}"), cx);
-                                                });
-                                            }),
-                                    ),
-                                )
-                        })),
-                )
-        }));
+    let visibility_group = SettingGroup::new().title("Model Visibility").item(SettingItem::render(move |_, _, cx| {
+        let (models, hidden, app_hm_w) = (visibility_models.clone(), hidden_models_snapshot.clone(), app_hm_w.clone());
+        v_flex()
+            .w_full()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .bg(cx.theme().muted)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(div().flex_1().child("Model ID"))
+                    .child(div().w(px(84.)).child("Status"))
+                    .child(div().w(px(64.)).text_right().child("Visible")),
+            )
+            .child(
+                v_flex()
+                    .id("agy-model-visibility-table")
+                    .w_full()
+                    .when(models.is_empty(), |el| {
+                        el.child(div().px_3().py_4().text_xs().text_color(cx.theme().muted_foreground).child("No models discovered yet. Refresh the account pool above."))
+                    })
+                    .children(models.into_iter().enumerate().map(|(idx, model_id)| {
+                        let is_hidden = hidden.iter().any(|h| h == &model_id);
+                        let (mid_write, app_hm_w) = (model_id.clone(), app_hm_w.clone());
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .px_3()
+                            .py_2()
+                            .when(idx > 0, |el| el.border_t_1().border_color(cx.theme().border))
+                            .child(div().flex_1().min_w_0().text_xs().font_medium().text_color(cx.theme().foreground).child(model_id))
+                            .child(h_flex().w(px(84.)).items_center().child(if is_hidden {
+                                Tag::secondary().small().child("Hidden").into_any_element()
+                            } else {
+                                Tag::primary().small().child("Shown").into_any_element()
+                            }))
+                            .child(h_flex().w(px(64.)).justify_end().child(
+                                Switch::new(("settings-agy-vis-sw", idx)).checked(!is_hidden).on_click(move |visible, _, cx| {
+                                    let mid = mid_write.clone();
+                                    app_hm_w.update(cx, |s, cx| {
+                                        let mut list = s.agy_link_state.as_ref().map(|st| st.settings.hidden_models.clone()).unwrap_or_default();
+                                        if *visible { list.retain(|h| h != &mid); } else if !list.iter().any(|h| h == &mid) { list.push(mid); }
+                                        if let Some(st) = s.agy_link_state.as_mut() { st.settings.hidden_models = list.clone(); }
+                                        s.sync_agy_selected_model_visibility(cx);
+                                        let arg = if list.is_empty() { "clear".to_string() } else { list.join(",") };
+                                        s.send_agy_command(format!("/agy hidden-models {arg}"), cx);
+                                    });
+                                }),
+                            ))
+                    })),
+            )
+    }));
 
     // 4. Image Generation
-    let mut img_model_options = vec![(
-        SharedString::from("default"),
-        SharedString::from("Default (Gemini Flash)"),
-    )];
+    let mut img_model_options = agy_opts(&[("default", "Default (Gemini Flash)")]);
     if let Some(ref st) = agy_state {
-        for m in &st.available_models {
-            img_model_options.push((SharedString::from(m.clone()), SharedString::from(m.clone())));
-        }
+        img_model_options.extend(st.available_models.iter().map(|m| (SharedString::from(m.clone()), SharedString::from(m.clone()))));
     }
-    let img_effort_options = vec![
-        (SharedString::from("low"), SharedString::from("Low (Fast)")),
-        (SharedString::from("medium"), SharedString::from("Medium")),
-        (SharedString::from("high"), SharedString::from("High")),
-    ];
-    let img_timeout_options = vec![
-        (SharedString::from("120"), SharedString::from("120 seconds")),
-        (SharedString::from("240"), SharedString::from("240 seconds")),
-        (SharedString::from("360"), SharedString::from("360 seconds")),
-        (SharedString::from("600"), SharedString::from("600 seconds")),
-    ];
-    let img_retry_options = vec![
-        (SharedString::from("0"), SharedString::from("0 retries")),
-        (SharedString::from("1"), SharedString::from("1 retry")),
-        (SharedString::from("2"), SharedString::from("2 retries")),
-        (SharedString::from("3"), SharedString::from("3 retries")),
-    ];
-
-    let app_im_r = app_state.clone();
-    let app_im_w = app_state.clone();
-    let app_ie_r = app_state.clone();
-    let app_ie_w = app_state.clone();
-    let app_it_r = app_state.clone();
-    let app_it_w = app_state.clone();
-    let app_ir_r = app_state.clone();
-    let app_ir_w = app_state.clone();
-    let app_img_tool_r = app_state.clone();
-    let app_img_tool_w = app_state.clone();
-
     let image_group = SettingGroup::new()
         .title("Image Generation")
-        .item(
-            SettingItem::new(
-                "Image Generation Model",
-                SettingField::dropdown(
-                    img_model_options,
-                    move |cx: &App| {
-                        let m = app_im_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.image_model.as_str())
-                            .unwrap_or("");
-                        SharedString::from(if m.is_empty() { "default" } else { m }.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_im_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy image-model {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Model that drives generate_image calls."),
-        )
-        .item(
-            SettingItem::new(
-                "Image Thinking Effort",
-                SettingField::dropdown(
-                    img_effort_options,
-                    move |cx: &App| {
-                        let e = app_ie_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.image_effort.as_str())
-                            .unwrap_or("low");
-                        SharedString::from(e.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_ie_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy image-effort {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Reasoning effort used for the image generation prompt hop."),
-        )
-        .item(
-            SettingItem::new(
-                "Image Generation Timeout",
-                SettingField::dropdown(
-                    img_timeout_options,
-                    move |cx: &App| {
-                        let sec = app_it_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| (s.settings.image_timeout_ms / 1000).max(10))
-                            .unwrap_or(240);
-                        SharedString::from(sec.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_it_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy image-timeout {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Wall-clock timeout cap for a single image generation run."),
-        )
-        .item(
-            SettingItem::new(
-                "Image Generation Retries",
-                SettingField::dropdown(
-                    img_retry_options,
-                    move |cx: &App| {
-                        let r = app_ir_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.image_retries)
-                            .unwrap_or(1);
-                        SharedString::from(r.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_ir_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy image-retries {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Extra retry attempts after a retryable image generation failure."),
-        )
-        .item(
-            SettingItem::new(
-                "In-Session agy_image Tool",
-                SettingField::switch(
-                    move |cx: &App| {
-                        app_img_tool_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.image_tool)
-                            .unwrap_or(false)
-                    },
-                    move |val: bool, cx: &mut App| {
-                        let cmd = if val { "/agy image-tool on" } else { "/agy image-tool off" };
-                        app_img_tool_w.update(cx, |s, cx| s.send_agy_command(cmd.to_string(), cx));
-                    },
-                ),
-            )
-            .description("Expose the agy_image tool to Pi models so they can generate or edit images mid-conversation."),
-        );
+        .item(agy_dropdown(
+            "Image Generation Model",
+            "Model that drives generate_image calls.".into(),
+            img_model_options,
+            |s| SharedString::from(if s.image_model.is_empty() { "default" } else { s.image_model.as_str() }.to_string()),
+            "default",
+            "/agy image-model",
+        ))
+        .item(agy_dropdown(
+            "Image Thinking Effort",
+            "Reasoning effort used for the image generation prompt hop.".into(),
+            agy_opts(&[("low", "Low (Fast)"), ("medium", "Medium"), ("high", "High")]),
+            |s| SharedString::from(s.image_effort.clone()),
+            "low",
+            "/agy image-effort",
+        ))
+        .item(agy_dropdown(
+            "Image Generation Timeout",
+            "Wall-clock timeout cap for a single image generation run.".into(),
+            agy_opts(&[("120", "120 seconds"), ("240", "240 seconds"), ("360", "360 seconds"), ("600", "600 seconds")]),
+            |s| SharedString::from((s.image_timeout_ms / 1000).max(10).to_string()),
+            "240",
+            "/agy image-timeout",
+        ))
+        .item(agy_dropdown(
+            "Image Generation Retries",
+            "Extra retry attempts after a retryable image generation failure.".into(),
+            agy_opts(&[("0", "0 retries"), ("1", "1 retry"), ("2", "2 retries"), ("3", "3 retries")]),
+            |s| SharedString::from(s.image_retries.to_string()),
+            "1",
+            "/agy image-retries",
+        ))
+        .item(agy_switch(
+            "In-Session agy_image Tool",
+            "Expose the agy_image tool to Pi models so they can generate or edit images mid-conversation.",
+            false,
+            |s| s.image_tool,
+            "/agy image-tool",
+        ));
 
     // 5. Proxy & Execution
-    let transport_options = vec![
-        (SharedString::from("cli"), SharedString::from("CLI (Per-Turn Spawn)")),
-        (SharedString::from("acp"), SharedString::from("ACP (Persistent Pool)")),
-    ];
-    let perm_options = vec![
-        (SharedString::from("skip"), SharedString::from("skip (Full Auto)")),
-        (SharedString::from("accept-edits"), SharedString::from("accept-edits")),
-        (SharedString::from("plan"), SharedString::from("plan (Read-Only)")),
-    ];
-    let mc_options = vec![
-        (SharedString::from("0"), SharedString::from("Unlimited")),
-        (SharedString::from("2"), SharedString::from("2 streams")),
-        (SharedString::from("4"), SharedString::from("4 streams")),
-        (SharedString::from("8"), SharedString::from("8 streams")),
-    ];
+    let acp_desc = agy_state.as_ref().filter(|st| st.settings.transport == "acp").map(|st| {
+        let mut extra = Vec::new();
+        if st.settings.acp_draining_processes > 0 { extra.push(format!("draining: {}", st.settings.acp_draining_processes)); }
+        if st.settings.acp_stray_processes > 0 { extra.push(format!("stray: {}", st.settings.acp_stray_processes)); }
+        if st.settings.acp_slot_overwrite_detected_count > 0 { extra.push(format!("slot overwrites: {}", st.settings.acp_slot_overwrite_detected_count)); }
+        let suffix = if extra.is_empty() { String::new() } else { format!(", {}", extra.join(", ")) };
+        format!("Choose between per-turn CLI spawns and persistent ACP sessions (active processes: {}, sessions: {}{suffix}).", st.settings.acp_active_processes, st.settings.acp_sessions)
+    }).unwrap_or_else(|| "Choose between per-turn CLI spawns and persistent ACP sessions (reduces turn startup latency).".to_string());
 
-    let app_tr_r = app_state.clone();
-    let app_tr_w = app_state.clone();
-    let app_sb_r = app_state.clone();
-    let app_sb_w = app_state.clone();
-    let app_eco_r = app_state.clone();
-    let app_eco_w = app_state.clone();
-    let app_eco_now = app_state.clone();
-    let app_px_r = app_state.clone();
-    let app_px_w = app_state.clone();
-    let app_pm_r = app_state.clone();
-    let app_pm_w = app_state.clone();
-    let app_par_r = app_state.clone();
-    let app_par_w = app_state.clone();
-    let app_mc_r = app_state.clone();
-    let app_mc_w = app_state.clone();
-    let app_sup_r = app_state.clone();
-    let app_sup_w = app_state.clone();
-
-    let acp_desc = if let Some(ref st) = agy_state {
-        if st.settings.transport == "acp" {
-            let mut extra = Vec::new();
-            if st.settings.acp_draining_processes > 0 {
-                extra.push(format!("draining: {}", st.settings.acp_draining_processes));
-            }
-            if st.settings.acp_stray_processes > 0 {
-                extra.push(format!("stray: {}", st.settings.acp_stray_processes));
-            }
-            if st.settings.acp_slot_overwrite_detected_count > 0 {
-                extra.push(format!("slot overwrites: {}", st.settings.acp_slot_overwrite_detected_count));
-            }
-            let suffix = if extra.is_empty() {
-                String::new()
-            } else {
-                format!(", {}", extra.join(", "))
-            };
-            format!(
-                "Choose between per-turn CLI spawns and persistent ACP sessions (active processes: {}, sessions: {}{suffix}).",
-                st.settings.acp_active_processes, st.settings.acp_sessions
-            )
+    let cache_desc = agy_state.as_ref().and_then(|s| s.settings.cache_stats.as_ref()).map(|cs| {
+        if cs.today.turns > 0 {
+            let rate = cs.today.hit_percent.map(|r| format!("{r:.1}%")).unwrap_or_else(|| "—".into());
+            let last_str = cs.last.as_ref().and_then(|l| l.hit_percent).map(|r| format!(", last turn: {r:.1}%")).unwrap_or_default();
+            format!("Prompt cache telemetry today across {} ACP turn(s) — hit rate: {rate}{last_str}.", cs.today.turns)
         } else {
-            "Choose between per-turn CLI spawns and persistent ACP sessions (reduces turn startup latency).".to_string()
+            "Prompt cache telemetry for persistent ACP turns (no turns recorded today).".into()
         }
-    } else {
-        "Choose between per-turn CLI spawns and persistent ACP sessions (reduces turn startup latency).".to_string()
-    };
+    }).unwrap_or_else(|| "Prompt cache telemetry for persistent ACP turns.".into());
 
-    let cache_desc = if let Some(cs) = agy_state.as_ref().and_then(|s| s.settings.cache_stats.as_ref()) {
-        let turns = cs.today.turns;
-        if turns > 0 {
-            let rate = cs
-                .today
-                .hit_percent
-                .map(|r| format!("{:.1}%", r))
-                .unwrap_or_else(|| "—".to_string());
-            let last_str = cs
-                .last
-                .as_ref()
-                .and_then(|l| l.hit_percent)
-                .map(|r| format!(", last turn: {:.1}%", r))
-                .unwrap_or_default();
-            format!("Prompt cache telemetry today across {turns} ACP turn(s) — hit rate: {rate}{last_str}.")
-        } else {
-            "Prompt cache telemetry for persistent ACP turns (no turns recorded today).".to_string()
-        }
-    } else {
-        "Prompt cache telemetry for persistent ACP turns.".to_string()
-    };
-    let app_cache_show = app_state.clone();
-    let app_cache_reset = app_state.clone();
-
+    let (app_cache_show, app_cache_reset) = (app_state.clone(), app_state.clone());
     let exec_group = SettingGroup::new()
         .title("Proxy & Execution")
-        .item(
-            SettingItem::new(
-                "Transport Mode",
-                SettingField::dropdown(
-                    transport_options,
-                    move |cx: &App| {
-                        let t = app_tr_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.transport.as_str())
-                            .unwrap_or("cli");
-                        SharedString::from(t.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_tr_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy transport {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description(SharedString::from(acp_desc)),
-        )
+        .item(agy_dropdown(
+            "Transport Mode",
+            SharedString::from(acp_desc),
+            agy_opts(&[("cli", "CLI (Per-Turn Spawn)"), ("acp", "ACP (Persistent Pool)")]),
+            |s| SharedString::from(s.transport.clone()),
+            "cli",
+            "/agy transport",
+        ))
         .item(
             SettingItem::new(
                 "ACP Cache Metrics",
                 SettingField::render(move |_, _, _| {
-                    let app_show = app_cache_show.clone();
-                    let app_rst = app_cache_reset.clone();
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("agy-cache-status-btn")
-                                .outline()
-                                .small()
-                                .label("Report")
-                                .tooltip("Print detailed ACP cache metrics (/agy cache-status)")
-                                .on_click(move |_, _, cx| {
-                                    app_show.update(cx, |s, cx| {
-                                        s.send_agy_command("/agy cache-status".to_string(), cx);
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("agy-cache-reset-btn")
-                                .outline()
-                                .small()
-                                .label("Reset")
-                                .tooltip("Reset ACP cache metrics (/agy cache reset)")
-                                .on_click(move |_, _, cx| {
-                                    app_rst.update(cx, |s, cx| {
-                                        s.send_agy_command("/agy cache reset".to_string(), cx);
-                                    });
-                                }),
-                        )
+                    let (app_show, app_rst) = (app_cache_show.clone(), app_cache_reset.clone());
+                    h_flex().items_center().gap_2()
+                        .child(Button::new("agy-cache-status-btn").outline().small().label("Report").tooltip("Print detailed ACP cache metrics (/agy cache-status)").on_click(move |_, _, cx| {
+                            app_show.update(cx, |s, cx| s.send_agy_command("/agy cache-status".into(), cx));
+                        }))
+                        .child(Button::new("agy-cache-reset-btn").outline().small().label("Reset").tooltip("Reset ACP cache metrics (/agy cache reset)").on_click(move |_, _, cx| {
+                            app_rst.update(cx, |s, cx| s.send_agy_command("/agy cache reset".into(), cx));
+                        }))
                 }),
             )
             .description(SharedString::from(cache_desc)),
         )
-        .item(
-            SettingItem::new(
-                "Terminal Sandbox",
-                SettingField::switch(
-                    move |cx: &App| {
-                        app_sb_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.sandbox)
-                            .unwrap_or(false)
-                    },
-                    move |val: bool, cx: &mut App| {
-                        let cmd = if val { "/agy sandbox on" } else { "/agy sandbox off" };
-                        app_sb_w.update(cx, |s, cx| s.send_agy_command(cmd.to_string(), cx));
-                    },
-                ),
-            )
-            .description("Pass --sandbox to agy CLI turns to isolate shell tool execution."),
-        )
-        .item(
-            SettingItem::new(
-                "Sync Account Customizations",
-                SettingField::render(move |_, _, cx| {
-                    let on = app_eco_r
-                        .read(cx)
-                        .agy_link_state
-                        .as_ref()
-                        .map(|s| s.settings.sync_account_customizations)
-                        .unwrap_or(false);
-                    let app_sw = app_eco_w.clone();
-                    let app_btn = app_eco_now.clone();
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("agy-sync-eco-now-btn")
-                                .outline()
-                                .small()
-                                .label("Sync Now")
-                                .on_click(move |_, _, cx| {
-                                    app_btn.update(cx, |s, cx| {
-                                        s.send_agy_command("/agy sync-ecosystem run".to_string(), cx);
-                                    });
-                                }),
+        .item(agy_switch("Terminal Sandbox", "Pass --sandbox to agy CLI turns to isolate shell tool execution.", false, |s| s.sandbox, "/agy sandbox"))
+        .item(agy_switch_with_btn(
+            "Sync Account Customizations",
+            "Mirror primary home plugins, skills, and agents into isolated pool accounts.",
+            "agy-sync-eco-now-btn",
+            "Sync Now",
+            None,
+            "/agy sync-ecosystem run",
+            "agy-sync-eco-sw",
+            |s| s.sync_account_customizations,
+            "/agy sync-ecosystem",
+        ))
+        .item(agy_text_input(
+            "Global Upstream Proxy",
+            "Global HTTP/SOCKS5 proxy URL or IP:port for agy spawns and Google quota API calls (leave empty for direct).",
+            "agy-global-proxy-input",
+            "http://127.0.0.1:7890",
+            |s| s.proxy_url.clone(),
+            "/agy proxy-global",
+            "clear",
+        ))
+        .item(agy_dropdown(
+            "Permission Mode",
+            "Tool permission mode passed to agy CLI turns.".into(),
+            agy_opts(&[("skip", "skip (Full Auto)"), ("accept-edits", "accept-edits"), ("plan", "plan (Read-Only)")]),
+            |s| SharedString::from(s.permission_mode.clone()),
+            "skip",
+            "/agy permission",
+        ))
+        .item(agy_switch("Same-Account Parallel Sessions", "Allow multiple sessions sharing the same account to run agy in parallel.", false, |s| s.parallel_same_account, "/agy parallel"))
+        .item(agy_dropdown(
+            "Max Concurrent Streams",
+            "Cap concurrent agy request streams across sessions.".into(),
+            agy_opts(&[("0", "Unlimited"), ("2", "2 streams"), ("4", "4 streams"), ("8", "8 streams")]),
+            |s| SharedString::from(s.max_concurrent.to_string()),
+            "0",
+            "/agy max-concurrent",
+        ))
+        .item(agy_switch("Suppress agy CLI Auto-Update", "Prevent agy CLI background auto-updater from spawning extra child processes.", false, |s| s.suppress_agy_auto_update, "/agy suppress-update"));
+
+    // 6. AGY Plugins
+    let mut agy_plugins_group = SettingGroup::new().title("AGY Plugins").item({
+        let (app_inst, app_ref) = (app_state.clone(), app_state.clone());
+        SettingItem::new(
+            tr(locale, "settings.pluginManagement"),
+            SettingField::render(move |_, window, cx| {
+                let is_busy = app_inst.read(cx).agy_link_loading;
+                let show_input = window.use_keyed_state(SharedString::from("agy-plugin-show-install-row"), cx, |_, _| false);
+                let input_state = window.use_keyed_state(SharedString::from("agy-plugin-install-input"), cx, |window, cx| {
+                    cx.new(|cx| InputState::new(window, cx).placeholder("Git URL or local plugin directory…"))
+                });
+                let is_open = *show_input.read(cx);
+                let inp_entity = input_state.read(cx).clone();
+                let (inp_for_btn, app_for_btn, app_for_ref) = (inp_entity.clone(), app_inst.clone(), app_ref.clone());
+                let (show_for_toggle, show_for_submit) = (show_input.clone(), show_input.clone());
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .items_center()
+                    .gap_2()
+                    .when(is_open, |el| {
+                        el.child(Input::new(&inp_entity).small().w(px(220.))).child(
+                            Button::new("agy-plugin-install-submit").primary().small().h(px(28.)).label("Install").loading(is_busy).disabled(is_busy).on_click(move |_, window, cx| {
+                                let val = inp_for_btn.read(cx).value().trim().to_string();
+                                if val.is_empty() { return; }
+                                app_for_btn.update(cx, |s, cx| if !s.agy_link_loading { s.send_agy_command(format!("/agy plugin install {val}"), cx); });
+                                inp_for_btn.update(cx, |st, cx| st.set_value("", window, cx));
+                                show_for_submit.update(cx, |v, _| *v = false);
+                            }),
                         )
-                        .child(
-                            Switch::new("agy-sync-eco-sw")
-                                .checked(on)
-                                .on_click(move |checked, _, cx| {
-                                    let cmd = if *checked {
-                                        "/agy sync-ecosystem on"
-                                    } else {
-                                        "/agy sync-ecosystem off"
-                                    };
-                                    app_sw.update(cx, |s, cx| s.send_agy_command(cmd.to_string(), cx));
-                                }),
-                        )
-                }),
-            )
-            .description("Mirror primary home plugins, skills, and agents into isolated pool accounts."),
+                    })
+                    .when(!is_open, |el| {
+                        el.child(Button::new("agy-plugin-add-btn").primary().small().h(px(28.)).w(SETTINGS_BTN_W).icon(IconName::Plus).label(tr(locale, "settings.add")).disabled(is_busy).on_click(move |_, _, cx| {
+                            show_for_toggle.update(cx, |v, cx| { *v = true; cx.notify(); });
+                        }))
+                    })
+                    .child(Button::new("agy-plugin-refresh-btn").outline().small().h(px(28.)).w(SETTINGS_BTN_W).disabled(is_busy).loading(is_busy).loading_icon(Icon::new(crate::icons::LoaderCircleIcon)).icon(IconName::RefreshCw).label(tr(locale, "common.refresh")).on_click(move |_, _, cx| {
+                        app_for_ref.update(cx, |s, cx| if !s.agy_link_loading { s.send_agy_command("/agy refresh".into(), cx); });
+                    }))
+            }),
         )
-        .item(
-            SettingItem::new(
-                "Global Upstream Proxy",
-                SettingField::render(move |_, window, cx| {
-                    struct AgyProxyFieldState {
-                        input: Entity<InputState>,
-                        last_synced: String,
-                        _sub: gpui_kit::Subscription,
-                    }
-                    let current_proxy = app_px_r
-                        .read(cx)
-                        .agy_link_state
-                        .as_ref()
-                        .map(|s| s.settings.proxy_url.clone())
-                        .unwrap_or_default();
+    });
 
-                    let apply_proxy = {
-                        let app_w = app_px_w.clone();
-                        move |raw: String, cx: &mut App| {
-                            let trimmed = raw.trim();
-                            let cmd = if trimmed.is_empty() {
-                                "/agy proxy-global clear".to_string()
-                            } else {
-                                format!("/agy proxy-global {trimmed}")
-                            };
-                            app_w.update(cx, |s, cx| {
-                                s.send_agy_command(cmd, cx);
-                            });
-                        }
-                    };
-
-                    let state_entity = window.use_keyed_state(
-                        SharedString::from("agy-global-proxy-input"),
-                        cx,
-                        {
-                            let initial = current_proxy.clone();
-                            let on_ev = apply_proxy.clone();
-                            |window, cx| {
-                                let input = cx.new(|cx| {
-                                    InputState::new(window, cx)
-                                        .default_value(initial.clone())
-                                        .placeholder("http://127.0.0.1:7890")
-                                });
-                                let _sub = cx.subscribe(&input, move |_, inp, ev: &InputEvent, cx| {
-                                    if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                                        let val = inp.read(cx).value().to_string();
-                                        on_ev(val, cx);
-                                    }
-                                });
-                                AgyProxyFieldState {
-                                    input,
-                                    last_synced: initial,
-                                    _sub,
-                                }
-                            }
-                        },
-                    );
-
-                    state_entity.update(cx, |st, cx| {
-                        let is_focused = st.input.read(cx).focus_handle(cx).is_focused(window);
-                        if !is_focused && st.last_synced != current_proxy {
-                            st.last_synced = current_proxy.clone();
-                            st.input.update(cx, |inp, cx| {
-                                inp.set_value(current_proxy.clone(), window, cx);
-                            });
-                        }
-                    });
-
-                    let inp_entity = state_entity.read(cx).input.clone();
-                    let inp_save = inp_entity.clone();
-                    let inp_clear = inp_entity.clone();
-                    let on_save = apply_proxy.clone();
-                    let on_clear = apply_proxy.clone();
-
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(Input::new(&inp_entity).small().w(px(210.)))
-                        .child(
-                            Button::new("agy-proxy-save-btn")
-                                .outline()
-                                .small()
-                                .label("Save")
-                                .on_click(move |_, _, cx| {
-                                    let val = inp_save.read(cx).value().to_string();
-                                    on_save(val, cx);
-                                }),
-                        )
-                        .when(!current_proxy.is_empty(), |el| {
-                            el.child(
-                                Button::new("agy-proxy-clear-btn")
-                                    .ghost()
-                                    .small()
-                                    .label("Clear")
-                                    .on_click(move |_, window, cx| {
-                                        inp_clear.update(cx, |inp, cx| {
-                                            inp.set_value(SharedString::default(), window, cx);
-                                        });
-                                        on_clear(String::new(), cx);
-                                    }),
-                            )
-                        })
-                }),
-            )
-            .description("Global HTTP/SOCKS5 proxy URL or IP:port for agy spawns and Google quota API calls (leave empty for direct)."),
-        )
-        .item(
-            SettingItem::new(
-                "Permission Mode",
-                SettingField::dropdown(
-                    perm_options,
-                    move |cx: &App| {
-                        let p = app_pm_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.permission_mode.as_str())
-                            .unwrap_or("skip");
-                        SharedString::from(p.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_pm_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy permission {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Tool permission mode passed to agy CLI turns."),
-        )
-        .item(
-            SettingItem::new(
-                "Same-Account Parallel Sessions",
-                SettingField::switch(
-                    move |cx: &App| {
-                        app_par_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.parallel_same_account)
-                            .unwrap_or(false)
-                    },
-                    move |val: bool, cx: &mut App| {
-                        let cmd = if val { "/agy parallel on" } else { "/agy parallel off" };
-                        app_par_w.update(cx, |s, cx| s.send_agy_command(cmd.to_string(), cx));
-                    },
-                ),
-            )
-            .description("Allow multiple sessions sharing the same account to run agy in parallel."),
-        )
-        .item(
-            SettingItem::new(
-                "Max Concurrent Streams",
-                SettingField::dropdown(
-                    mc_options,
-                    move |cx: &App| {
-                        let mc = app_mc_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.max_concurrent)
-                            .unwrap_or(0);
-                        SharedString::from(mc.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_mc_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy max-concurrent {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Cap concurrent agy request streams across sessions."),
-        )
-        .item(
-            SettingItem::new(
-                "Suppress agy CLI Auto-Update",
-                SettingField::switch(
-                    move |cx: &App| {
-                        app_sup_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.suppress_agy_auto_update)
-                            .unwrap_or(false)
-                    },
-                    move |val: bool, cx: &mut App| {
-                        let cmd = if val { "/agy suppress-update on" } else { "/agy suppress-update off" };
-                        app_sup_w.update(cx, |s, cx| s.send_agy_command(cmd.to_string(), cx));
-                    },
-                ),
-            )
-            .description("Prevent agy CLI background auto-updater from spawning extra child processes."),
-        );
-
-    let app_compact_r = app_state.clone();
-    let app_compact_w = app_state.clone();
-    let app_retry_r = app_state.clone();
-    let app_retry_w = app_state.clone();
-    let app_slim_r = app_state.clone();
-    let app_slim_w = app_state.clone();
-    let app_agent_r = app_state.clone();
-    let app_agent_w = app_state.clone();
-    let app_agy_set_r = app_state.clone();
-    let app_agy_set_w = app_state.clone();
-
-    let compact_options = vec![
-        (SharedString::from("default"), SharedString::from("Default (256K)")),
-        (SharedString::from("512k"), SharedString::from("512K")),
-        (SharedString::from("850k"), SharedString::from("850K")),
-        (SharedString::from("900k"), SharedString::from("900K (Recommended)")),
-        (SharedString::from("1m"), SharedString::from("1M")),
-    ];
-
-    let api_retry_options = vec![
-        (SharedString::from("0"), SharedString::from("0 (agy default)")),
-        (SharedString::from("1"), SharedString::from("1")),
-        (SharedString::from("3"), SharedString::from("3 (Recommended)")),
-        (SharedString::from("5"), SharedString::from("5")),
-        (SharedString::from("8"), SharedString::from("8")),
-        (SharedString::from("10"), SharedString::from("10")),
-    ];
-
-    let mut agy_plugins_group = SettingGroup::new()
-        .title("AGY Plugins")
-        .item({
-            let app_inst = app_state.clone();
-            let app_ref = app_state.clone();
-            SettingItem::new(
-                tr(locale, "settings.pluginManagement"),
-                SettingField::render(move |_, window, cx| {
-                    let is_busy = app_inst.read(cx).agy_link_loading;
-                    let show_input = window.use_keyed_state(
-                        SharedString::from("agy-plugin-show-install-row"),
-                        cx,
-                        |_, _| false,
-                    );
-                    let input_state = window.use_keyed_state(
-                        SharedString::from("agy-plugin-install-input"),
-                        cx,
-                        |window, cx| {
-                            cx.new(|cx| {
-                                InputState::new(window, cx)
-                                    .placeholder("Git URL or local plugin directory…")
-                            })
-                        },
-                    );
-                    let is_open = *show_input.read(cx);
-                    let inp_entity = input_state.read(cx).clone();
-                    let inp_for_btn = inp_entity.clone();
-                    let app_for_btn = app_inst.clone();
-                    let app_for_ref = app_ref.clone();
-                    let show_for_toggle = show_input.clone();
-                    let show_for_submit = show_input.clone();
-
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .items_center()
-                        .gap_2()
-                        .when(is_open, |el| {
-                            el.child(Input::new(&inp_entity).small().w(px(220.)))
-                                .child(
-                                    Button::new("agy-plugin-install-submit")
-                                        .primary()
-                                        .small()
-                                        .h(px(28.))
-                                        .label("Install")
-                                        .loading(is_busy)
-                                        .disabled(is_busy)
-                                        .on_click(move |_, window, cx| {
-                                            let val = inp_for_btn.read(cx).value().trim().to_string();
-                                            if val.is_empty() {
-                                                return;
-                                            }
-                                            app_for_btn.update(cx, |s, cx| {
-                                                if s.agy_link_loading {
-                                                    return;
-                                                }
-                                                s.send_agy_command(format!("/agy plugin install {val}"), cx);
-                                            });
-                                            inp_for_btn.update(cx, |st, cx| st.set_value("", window, cx));
-                                            show_for_submit.update(cx, |v, _| *v = false);
-                                        }),
-                                )
-                        })
-                        .when(!is_open, |el| {
-                            el.child(
-                                Button::new("agy-plugin-add-btn")
-                                    .primary()
-                                    .small()
-                                    .h(px(28.))
-                                    .w(SETTINGS_BTN_W)
-                                    .icon(IconName::Plus)
-                                    .label(tr(locale, "settings.add"))
-                                    .disabled(is_busy)
-                                    .on_click(move |_, _, cx| {
-                                        show_for_toggle.update(cx, |v, cx| {
-                                            *v = true;
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                        })
-                        .child(
-                            Button::new("agy-plugin-refresh-btn")
-                                .outline()
-                                .small()
-                                .h(px(28.))
-                                .w(SETTINGS_BTN_W)
-                                .disabled(is_busy)
-                                .loading(is_busy)
-                                .loading_icon(Icon::new(crate::icons::LoaderCircleIcon))
-                                .icon(IconName::RefreshCw)
-                                .label(tr(locale, "common.refresh"))
-                                .on_click(move |_, _, cx| {
-                                    app_for_ref.update(cx, |s, cx| {
-                                        if !s.agy_link_loading {
-                                            s.send_agy_command("/agy refresh".to_string(), cx);
-                                        }
-                                    });
-                                }),
-                        )
-                }),
-            )
-        });
-
-    let all_agy_plugins = agy_state
-        .as_ref()
-        .map(|s| s.settings.plugins.clone())
-        .unwrap_or_default();
-
+    let all_agy_plugins = agy_state.as_ref().map(|s| s.settings.plugins.clone()).unwrap_or_default();
     if all_agy_plugins.is_empty() {
         agy_plugins_group = agy_plugins_group.item(SettingItem::new(
             tr(locale, "settings.emptySidecar"),
@@ -2534,11 +1785,7 @@ pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, 
     } else {
         for (idx, plugin) in all_agy_plugins.into_iter().enumerate() {
             let pname = plugin.name.clone();
-            let display = plugin
-                .display_name
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| plugin.name.clone());
+            let display = plugin.display_name.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| plugin.name.clone());
             let source_tag = match plugin.source.as_deref() {
                 Some("bundled") => "Bundled",
                 Some("github") => "GitHub",
@@ -2547,14 +1794,10 @@ pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, 
             };
             let is_external = plugin.source.as_deref() == Some("external");
             let is_installed = plugin.installed || plugin.enabled;
-            let desc = plugin.description.clone();
-            let app_btn = app_state.clone();
+            let (desc, app_btn) = (plugin.description.clone(), app_state.clone());
             agy_plugins_group = agy_plugins_group.item(SettingItem::render(move |_, _, cx| {
                 let is_busy = app_btn.read(cx).agy_link_loading;
-                let app_click = app_btn.clone();
-                let target_name = pname.clone();
-                let display = display.clone();
-                let desc = desc.clone();
+                let (app_click, target_name, display, desc) = (app_btn.clone(), pname.clone(), display.clone(), desc.clone());
                 h_flex()
                     .w_full()
                     .items_center()
@@ -2562,490 +1805,88 @@ pub fn antigravity_setting_page(app_state: Entity<AppState>, locale: AppLocale, 
                     .gap_3()
                     .py_1()
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
+                        v_flex().flex_1().min_w_0().gap_1()
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(cx.theme().foreground)
-                                            .truncate()
-                                            .child(SharedString::from(display)),
-                                    )
+                                h_flex().items_center().gap_1p5()
+                                    .child(div().text_sm().font_medium().text_color(cx.theme().foreground).truncate().child(SharedString::from(display)))
                                     .child(Tag::secondary().xsmall().child(source_tag))
                                     .child(if is_installed {
-                                        Tag::success()
-                                            .xsmall()
-                                            .child(if plugin.enabled { "Installed" } else { "Disabled" })
+                                        Tag::success().xsmall().child(if plugin.enabled { "Installed" } else { "Disabled" })
                                     } else {
                                         Tag::secondary().xsmall().child("Not Installed")
                                     }),
                             )
-                            .when(!desc.trim().is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(SharedString::from(desc)),
-                                )
-                            }),
+                            .when(!desc.trim().is_empty(), |el| el.child(div().text_xs().text_color(cx.theme().muted_foreground).child(SharedString::from(desc)))),
                     )
                     .child(if is_installed {
-                        Button::new(("agy-plugin-uninstall", idx))
-                            .ghost()
-                            .small()
-                            .h(px(28.))
-                            .icon(Icon::new(crate::icons::TrashIcon))
-                            .text_color(cx.theme().danger)
-                            .tooltip("Uninstall")
-                            .disabled(is_busy)
-                            .on_click(move |_, _, cx| {
-                                let n = target_name.clone();
-                                app_click.update(cx, |s, cx| {
-                                    if s.agy_link_loading {
-                                        return;
-                                    }
-                                    s.send_agy_command(format!("/agy plugin disable {n}"), cx);
-                                });
-                            })
-                            .into_any_element()
+                        Button::new(("agy-plugin-uninstall", idx)).ghost().small().h(px(28.)).icon(Icon::new(crate::icons::TrashIcon)).text_color(cx.theme().danger).tooltip("Uninstall").disabled(is_busy).on_click(move |_, _, cx| {
+                            let n = target_name.clone();
+                            app_click.update(cx, |s, cx| if !s.agy_link_loading { s.send_agy_command(format!("/agy plugin disable {n}"), cx); });
+                        }).into_any_element()
                     } else if !is_external {
-                        Button::new(("agy-plugin-install", idx))
-                            .primary()
-                            .small()
-                            .h(px(28.))
-                            .icon(IconName::Plus)
-                            .label("Install")
-                            .loading(is_busy)
-                            .disabled(is_busy)
-                            .on_click(move |_, _, cx| {
-                                let n = target_name.clone();
-                                app_click.update(cx, |s, cx| {
-                                    if s.agy_link_loading {
-                                        return;
-                                    }
-                                    s.send_agy_command(format!("/agy plugin enable {n}"), cx);
-                                });
-                            })
-                            .into_any_element()
+                        Button::new(("agy-plugin-install", idx)).primary().small().h(px(28.)).icon(IconName::Plus).label("Install").loading(is_busy).disabled(is_busy).on_click(move |_, _, cx| {
+                            let n = target_name.clone();
+                            app_click.update(cx, |s, cx| if !s.agy_link_loading { s.send_agy_command(format!("/agy plugin enable {n}"), cx); });
+                        }).into_any_element()
                     } else {
                         div().into_any_element()
                     })
             }));
         }
     }
+
+    // 7. agy-cli settings
     let agy_cli_group = SettingGroup::new()
         .title("agy-cli settings")
-        .item(
-            SettingItem::new(
-                "Auto-Compact Threshold",
-                SettingField::dropdown(
-                    compact_options,
-                    move |cx: &App| {
-                        let ov = app_compact_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.auto_compact_override)
-                            .unwrap_or(0);
-                        let key = match ov {
-                            0 => "default",
-                            512_000 => "512k",
-                            850_000 => "850k",
-                            900_000 => "900k",
-                            1_000_000 => "1m",
-                            _ => "default",
-                        };
-                        SharedString::from(key)
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_compact_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy compact-limit {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Override agy's internal 256K auto-compaction budget via AGY_CLI_AUTO_COMPACT_OVERRIDE (also updates Pi's reported context window)."),
-        )
-        .item({
-            let app_pmb_r = app_state.clone();
-            let app_pmb_w = app_state.clone();
-            let pmb_options = vec![
-                (SharedString::from("default"), SharedString::from("Default (150 KB)")),
-                (SharedString::from("300k"), SharedString::from("300 KB")),
-                (SharedString::from("512k"), SharedString::from("512 KB")),
-                (SharedString::from("1m"), SharedString::from("1 MB")),
-                (SharedString::from("2m"), SharedString::from("2 MB")),
-                (SharedString::from("0"), SharedString::from("Unlimited (0)")),
-            ];
-            SettingItem::new(
-                "Prompt Max Bytes",
-                SettingField::dropdown(
-                    pmb_options,
-                    move |cx: &App| {
-                        let bytes = app_pmb_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.prompt_max_bytes)
-                            .unwrap_or(150_000);
-                        let key = match bytes {
-                            0 => "0",
-                            150_000 => "default",
-                            300_000 | 307_200 => "300k",
-                            512_000 | 524_288 => "512k",
-                            1_000_000 | 1_048_576 => "1m",
-                            2_000_000 | 2_097_152 => "2m",
-                            _ => "default",
-                        };
-                        SharedString::from(key)
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_pmb_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy prompt-max-bytes {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Maximum UTF-8 byte budget for agy prompts before trimming/spilling context (/agy prompt-max-bytes; 0 = unlimited).")
-        })
-        .item(
-            SettingItem::new(
-                "Model API Max Retries",
-                SettingField::dropdown(
-                    api_retry_options,
-                    move |cx: &App| {
-                        let r = app_retry_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.model_api_max_retries)
-                            .unwrap_or(3);
-                        SharedString::from(r.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_retry_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy net retries {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Inject AGY_CLI_MODEL_API_MAX_RETRIES to improve resilience against transient network failures."),
-        )
-        .item(
-            SettingItem::new(
-                "Slim Execution Guardrails",
-                SettingField::switch(
-                    move |cx: &App| {
-                        app_slim_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.slim_prompt_rules)
-                            .unwrap_or(true)
-                    },
-                    move |val: bool, cx: &mut App| {
-                        let cmd = if val { "/agy slim on" } else { "/agy slim off" };
-                        app_slim_w.update(cx, |s, cx| s.send_agy_command(cmd.to_string(), cx));
-                    },
-                ),
-            )
-            .description("Pass --disable-slash-commands in print mode and prepend concise execution guardrails."),
-        )
-        .item(
-            SettingItem::new(
-                "Custom Agent (--agent)",
-                SettingField::render(move |_, window, cx| {
-                    struct AgyAgentFieldState {
-                        input: Entity<InputState>,
-                        last_synced: String,
-                        _sub: gpui_kit::Subscription,
-                    }
-                    let current_agent = app_agent_r
-                        .read(cx)
-                        .agy_link_state
-                        .as_ref()
-                        .map(|s| s.settings.agent.clone())
-                        .unwrap_or_default();
+        .item(agy_dropdown(
+            "Auto-Compact Threshold",
+            "Override agy's internal 256K auto-compaction budget via AGY_CLI_AUTO_COMPACT_OVERRIDE (also updates Pi's reported context window).".into(),
+            agy_opts(&[("default", "Default (256K)"), ("512k", "512K"), ("850k", "850K"), ("900k", "900K (Recommended)"), ("1m", "1M")]),
+            |s| SharedString::from(match s.auto_compact_override { 512_000 => "512k", 850_000 => "850k", 900_000 => "900k", 1_000_000 => "1m", _ => "default" }),
+            "default",
+            "/agy compact-limit",
+        ))
+        .item(agy_dropdown(
+            "Prompt Max Bytes",
+            "Maximum UTF-8 byte budget for agy prompts before trimming/spilling context (/agy prompt-max-bytes; 0 = unlimited).".into(),
+            agy_opts(&[("default", "Default (150 KB)"), ("300k", "300 KB"), ("512k", "512 KB"), ("1m", "1 MB"), ("2m", "2 MB"), ("0", "Unlimited (0)")]),
+            |s| SharedString::from(match s.prompt_max_bytes { 0 => "0", 300_000 | 307_200 => "300k", 512_000 | 524_288 => "512k", 1_000_000 | 1_048_576 => "1m", 2_000_000 | 2_097_152 => "2m", _ => "default" }),
+            "default",
+            "/agy prompt-max-bytes",
+        ))
+        .item(agy_dropdown(
+            "Model API Max Retries",
+            "Inject AGY_CLI_MODEL_API_MAX_RETRIES to improve resilience against transient network failures.".into(),
+            agy_opts(&[("0", "0 (agy default)"), ("1", "1"), ("3", "3 (Recommended)"), ("5", "5"), ("8", "8"), ("10", "10")]),
+            |s| SharedString::from(s.model_api_max_retries.to_string()),
+            "3",
+            "/agy net retries",
+        ))
+        .item(agy_switch("Slim Execution Guardrails", "Pass --disable-slash-commands in print mode and prepend concise execution guardrails.", true, |s| s.slim_prompt_rules, "/agy slim"))
+        .item(agy_text_input("Custom Agent (--agent)", "Optional custom agy agent profile name passed via --agent (leave blank for default).", "agy-custom-agent-input", "default", |s| s.agent.clone(), "/agy agent", "clear"))
+        .item(agy_text_input("CLI Settings Override (--settings)", "Optional path or inline JSON object forwarded via --settings.", "agy-cli-settings-input", "path or JSON", |s| s.agy_settings.clone(), "/agy settings", "clear"));
 
-                    let apply_agent = {
-                        let app_w = app_agent_w.clone();
-                        move |raw: String, cx: &mut App| {
-                            let trimmed = raw.trim();
-                            let cmd = if trimmed.is_empty() {
-                                "/agy agent clear".to_string()
-                            } else {
-                                format!("/agy agent {trimmed}")
-                            };
-                            app_w.update(cx, |s, cx| s.send_agy_command(cmd, cx));
-                        }
-                    };
-
-                    let state_entity = window.use_keyed_state(
-                        SharedString::from("agy-custom-agent-input"),
-                        cx,
-                        {
-                            let initial = current_agent.clone();
-                            let on_ev = apply_agent.clone();
-                            |window, cx| {
-                                let input = cx.new(|cx| {
-                                    InputState::new(window, cx)
-                                        .default_value(initial.clone())
-                                        .placeholder("default")
-                                });
-                                let _sub = cx.subscribe(&input, move |_, inp, ev: &InputEvent, cx| {
-                                    if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                                        let val = inp.read(cx).value().to_string();
-                                        on_ev(val, cx);
-                                    }
-                                });
-                                AgyAgentFieldState {
-                                    input,
-                                    last_synced: initial,
-                                    _sub,
-                                }
-                            }
-                        },
-                    );
-
-                    state_entity.update(cx, |st, cx| {
-                        let is_focused = st.input.read(cx).focus_handle(cx).is_focused(window);
-                        if !is_focused && st.last_synced != current_agent {
-                            st.last_synced = current_agent.clone();
-                            st.input.update(cx, |inp, cx| {
-                                inp.set_value(current_agent.clone(), window, cx);
-                            });
-                        }
-                    });
-
-                    let inp_entity = state_entity.read(cx).input.clone();
-                    Input::new(&inp_entity).small().w(SETTINGS_DROPDOWN_W)
-                }),
-            )
-            .description("Optional custom agy agent profile name passed via --agent (leave blank for default)."),
-        )
-        .item(
-            SettingItem::new(
-                "CLI Settings Override (--settings)",
-                SettingField::render(move |_, window, cx| {
-                    struct AgyCliSettingsFieldState {
-                        input: Entity<InputState>,
-                        last_synced: String,
-                        _sub: gpui_kit::Subscription,
-                    }
-                    let current_val = app_agy_set_r
-                        .read(cx)
-                        .agy_link_state
-                        .as_ref()
-                        .map(|s| s.settings.agy_settings.clone())
-                        .unwrap_or_default();
-
-                    let apply_val = {
-                        let app_w = app_agy_set_w.clone();
-                        move |raw: String, cx: &mut App| {
-                            let trimmed = raw.trim();
-                            let cmd = if trimmed.is_empty() {
-                                "/agy settings clear".to_string()
-                            } else {
-                                format!("/agy settings {trimmed}")
-                            };
-                            app_w.update(cx, |s, cx| s.send_agy_command(cmd, cx));
-                        }
-                    };
-
-                    let state_entity = window.use_keyed_state(
-                        SharedString::from("agy-cli-settings-input"),
-                        cx,
-                        {
-                            let initial = current_val.clone();
-                            let on_ev = apply_val.clone();
-                            |window, cx| {
-                                let input = cx.new(|cx| {
-                                    InputState::new(window, cx)
-                                        .default_value(initial.clone())
-                                        .placeholder("path or JSON")
-                                });
-                                let _sub = cx.subscribe(&input, move |_, inp, ev: &InputEvent, cx| {
-                                    if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                                        let val = inp.read(cx).value().to_string();
-                                        on_ev(val, cx);
-                                    }
-                                });
-                                AgyCliSettingsFieldState {
-                                    input,
-                                    last_synced: initial,
-                                    _sub,
-                                }
-                            }
-                        },
-                    );
-
-                    state_entity.update(cx, |st, cx| {
-                        let is_focused = st.input.read(cx).focus_handle(cx).is_focused(window);
-                        if !is_focused && st.last_synced != current_val {
-                            st.last_synced = current_val.clone();
-                            st.input.update(cx, |inp, cx| {
-                                inp.set_value(current_val.clone(), window, cx);
-                            });
-                        }
-                    });
-
-                    let inp_entity = state_entity.read(cx).input.clone();
-                    Input::new(&inp_entity).small().w(SETTINGS_DROPDOWN_W)
-                }),
-            )
-            .description("Optional path or inline JSON object forwarded via --settings."),
-        );
-
-    // Orchestrator Overrides
-    let mut orch_model_options: Vec<(SharedString, SharedString)> = vec![
-        (SharedString::from("auto"), SharedString::from("Auto (agy default)")),
-    ];
+    // 8. Orchestrator Overrides
+    let mut orch_model_options = agy_opts(&[("auto", "Auto (agy default)")]);
     if let Some(ref st) = agy_state {
-        for m in &st.available_models {
-            orch_model_options.push((SharedString::from(m.clone()), SharedString::from(m.clone())));
-        }
+        orch_model_options.extend(st.available_models.iter().map(|m| (SharedString::from(m.clone()), SharedString::from(m.clone()))));
     }
-    let orch_effort_options = vec![
-        (SharedString::from("default"), SharedString::from("Default")),
-        (SharedString::from("minimal"), SharedString::from("Minimal")),
-        (SharedString::from("low"), SharedString::from("Low")),
-        (SharedString::from("medium"), SharedString::from("Medium")),
-        (SharedString::from("high"), SharedString::from("High")),
-        (SharedString::from("max"), SharedString::from("Max")),
-    ];
-    let app_opm_r = app_state.clone();
-    let app_opm_w = app_state.clone();
-    let app_ope_r = app_state.clone();
-    let app_ope_w = app_state.clone();
-    let app_oem_r = app_state.clone();
-    let app_oem_w = app_state.clone();
-    let app_oee_r = app_state.clone();
-    let app_oee_w = app_state.clone();
+    let orch_effort_options = agy_opts(&[("default", "Default"), ("minimal", "Minimal"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("max", "Max")]);
     let app_orch_clear = app_state.clone();
-
     let orchestrator_group = SettingGroup::new()
         .title("Orchestrator Overrides")
-        .item(
-            SettingItem::new(
-                "Planner Model",
-                SettingField::dropdown(
-                    orch_model_options.clone(),
-                    move |cx: &App| {
-                        let m = app_opm_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.orchestrator_planner_model.as_str())
-                            .unwrap_or("");
-                        SharedString::from(if m.is_empty() { "auto" } else { m }.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_opm_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy orchestrator planner {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Override the planner model used by Antigravity orchestrator models."),
-        )
-        .item(
-            SettingItem::new(
-                "Planner Thinking Effort",
-                SettingField::dropdown(
-                    orch_effort_options.clone(),
-                    move |cx: &App| {
-                        let e = app_ope_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.orchestrator_planner_effort.as_str())
-                            .unwrap_or("");
-                        SharedString::from(if e.is_empty() { "default" } else { e }.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_ope_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy orchestrator planner-effort {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Thinking effort for the orchestrator planner stage."),
-        )
-        .item(
-            SettingItem::new(
-                "Executor Model",
-                SettingField::dropdown(
-                    orch_model_options,
-                    move |cx: &App| {
-                        let m = app_oem_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.orchestrator_executor_model.as_str())
-                            .unwrap_or("");
-                        SharedString::from(if m.is_empty() { "auto" } else { m }.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_oem_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy orchestrator executor {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Override the executor model used by Antigravity orchestrator models."),
-        )
-        .item(
-            SettingItem::new(
-                "Executor Thinking Effort",
-                SettingField::dropdown(
-                    orch_effort_options,
-                    move |cx: &App| {
-                        let e = app_oee_r
-                            .read(cx)
-                            .agy_link_state
-                            .as_ref()
-                            .map(|s| s.settings.orchestrator_executor_effort.as_str())
-                            .unwrap_or("");
-                        SharedString::from(if e.is_empty() { "default" } else { e }.to_string())
-                    },
-                    move |val: SharedString, cx: &mut App| {
-                        app_oee_w.update(cx, |s, cx| {
-                            s.send_agy_command(format!("/agy orchestrator executor-effort {val}"), cx);
-                        });
-                    },
-                )
-                .w(SETTINGS_DROPDOWN_W),
-            )
-            .description("Thinking effort for the orchestrator executor stage."),
-        )
+        .item(agy_dropdown("Planner Model", "Override the planner model used by Antigravity orchestrator models.".into(), orch_model_options.clone(), |s| SharedString::from(if s.orchestrator_planner_model.is_empty() { "auto" } else { s.orchestrator_planner_model.as_str() }.to_string()), "auto", "/agy orchestrator planner"))
+        .item(agy_dropdown("Planner Thinking Effort", "Thinking effort for the orchestrator planner stage.".into(), orch_effort_options.clone(), |s| SharedString::from(if s.orchestrator_planner_effort.is_empty() { "default" } else { s.orchestrator_planner_effort.as_str() }.to_string()), "default", "/agy orchestrator planner-effort"))
+        .item(agy_dropdown("Executor Model", "Override the executor model used by Antigravity orchestrator models.".into(), orch_model_options, |s| SharedString::from(if s.orchestrator_executor_model.is_empty() { "auto" } else { s.orchestrator_executor_model.as_str() }.to_string()), "auto", "/agy orchestrator executor"))
+        .item(agy_dropdown("Executor Thinking Effort", "Thinking effort for the orchestrator executor stage.".into(), orch_effort_options, |s| SharedString::from(if s.orchestrator_executor_effort.is_empty() { "default" } else { s.orchestrator_executor_effort.as_str() }.to_string()), "default", "/agy orchestrator executor-effort"))
         .item(
             SettingItem::new(
                 "Reset Orchestrator Overrides",
                 SettingField::render(move |_, _, _| {
                     let app_clr = app_orch_clear.clone();
-                    Button::new("agy-orch-clear-btn")
-                        .outline()
-                        .small()
-                        .label("Reset to Default")
-                        .tooltip("Clear planner/executor model and effort overrides (/agy orchestrator clear)")
-                        .on_click(move |_, _, cx| {
-                            app_clr.update(cx, |s, cx| {
-                                s.send_agy_command("/agy orchestrator clear".to_string(), cx);
-                            });
-                        })
+                    Button::new("agy-orch-clear-btn").outline().small().label("Reset to Default").tooltip("Clear planner/executor model and effort overrides (/agy orchestrator clear)").on_click(move |_, _, cx| {
+                        app_clr.update(cx, |s, cx| s.send_agy_command("/agy orchestrator clear".into(), cx));
+                    })
                 }),
             )
             .description("Restore Antigravity's built-in orchestrator planner and executor defaults."),

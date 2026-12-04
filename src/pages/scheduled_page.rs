@@ -2027,22 +2027,6 @@ impl ScheduledPageView {
     }
 }
 
-fn form_field(
-    label: &'static str,
-    control: impl IntoElement,
-    cx: &gpui_kit::App,
-) -> impl IntoElement {
-    v_flex()
-        .gap_1()
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
-        .child(control)
-}
-
 fn fact_row(
     label: &'static str,
     value: SharedString,

@@ -458,13 +458,6 @@ impl SessionTreeIndex {
     }
 }
 
-/// Reads a `.jsonl` session file directly on disk, walking the active `parentId` -> `leafId`
-/// branch chain so switched branches are coherent and model changes stay accurate.
-pub fn parse_session_jsonl_file(path: &Path, next_id: &mut u64) -> Vec<ChatMessage> {
-    let index = SessionTreeIndex::from_jsonl_file(path);
-    index.extract_messages_for_leaf(None, next_id).0
-}
-
 pub fn parse_session_jsonl_with_siblings(
     path: &Path,
     target_leaf_id: Option<&str>,

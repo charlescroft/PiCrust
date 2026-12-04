@@ -630,94 +630,6 @@ pub fn save_network_proxy_local(enabled: bool, url: &str, no_proxy: &str) -> Res
     .map(|_| ())
 }
 
-/// Update `defaultTools` in `~/.pi/agent/settings.json` for `codemode` or `powershell`,
-/// preserving pi's `+tool` / `-tool` modifier rules.
-pub fn update_tool_settings_local(body: &Value) -> Result<(), String> {
-    update_global_settings(|settings| {
-        if let Some(codemode_pref) = body.get("codemode").and_then(Value::as_str) {
-            let mut entries: Vec<String> = settings
-                .get("defaultTools")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default();
-            entries.retain(|e| e.trim_start_matches(['+', '-']) != "codemode");
-            if codemode_pref == "always" {
-                entries.push("+codemode".to_string());
-            }
-            if entries.is_empty() {
-                settings.remove("defaultTools");
-            } else {
-                settings.insert("defaultTools".to_string(), json!(entries));
-            }
-        }
-        if let Some(ps_enabled) = body.get("enabled").and_then(Value::as_bool) {
-            let mut entries: Vec<String> = settings
-                .get("defaultTools")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default();
-            entries.retain(|e| {
-                let bare = e.trim_start_matches(['+', '-']);
-                bare != "powershell" && bare != "bash"
-            });
-            if ps_enabled {
-                entries.push("-bash".to_string());
-                entries.push("+powershell".to_string());
-            }
-            if entries.is_empty() {
-                settings.remove("defaultTools");
-            } else {
-                settings.insert("defaultTools".to_string(), json!(entries));
-            }
-        }
-        if let Some(mode) = body.get("codemodeMode").and_then(Value::as_str) {
-            let mut cm = settings
-                .get("codemode")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            if mode == "on" {
-                cm.remove("mode");
-            } else {
-                cm.insert("mode".to_string(), Value::String(mode.to_string()));
-            }
-            if cm.is_empty() {
-                settings.remove("codemode");
-            } else {
-                settings.insert("codemode".to_string(), Value::Object(cm));
-            }
-        }
-        if let Some(budget) = body.get("codemodeInlineBudget") {
-            let mut cm = settings
-                .get("codemode")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            if budget.as_str() == Some("default") || budget.is_null() {
-                cm.remove("inlineBudget");
-            } else {
-                cm.insert("inlineBudget".to_string(), budget.clone());
-            }
-            if cm.is_empty() {
-                settings.remove("codemode");
-            } else {
-                settings.insert("codemode".to_string(), Value::Object(cm));
-            }
-        }
-    })
-    .map(|_| ())
-}
-
 // ============================================================================
 // 3. Models Config (`~/.pi/agent/models.json`) & Enabled Models (`settings.json`)
 // ============================================================================
@@ -976,25 +888,6 @@ pub fn load_scheduled_task_runs_local(task_id: &str) -> Vec<ScheduledRunView> {
     out
 }
 
-pub fn append_scheduled_task_run_local(
-    task_id: &str,
-    run_record: &Value,
-) -> Result<(), String> {
-    let dir = scheduled_runs_dir();
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let runs_file = dir.join(format!("{task_id}.jsonl"));
-    let mut line = serde_json::to_string(run_record).map_err(|e| e.to_string())?;
-    line.push('\n');
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&runs_file)
-        .map_err(|e| e.to_string())?;
-    f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-    let _ = f.sync_all();
-    Ok(())
-}
-
 // ============================================================================
 // 5. Subagent Settings & Profiles (`~/.pi/agent/agents/`)
 // ============================================================================
@@ -1240,20 +1133,6 @@ pub fn save_subagent_profile_local(cwd: Option<&str>, body: &Value) -> Result<()
     md.push('\n');
 
     write_file_atomic(&file_path, md.as_bytes())
-}
-
-pub fn delete_subagent_profile_local(cwd: Option<&str>, scope: &str, name: &str) -> Result<(), String> {
-    let dir = if scope == "project" {
-        let c = cwd.filter(|s| !s.is_empty()).ok_or_else(|| "Project cwd required".to_string())?;
-        Path::new(c).join(".pi").join("agents")
-    } else {
-        pi_agent_dir().join("agents")
-    };
-    let candidate = dir.join(format!("{name}.md"));
-    if candidate.exists() {
-        fs::remove_file(&candidate).map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
 // ============================================================================
