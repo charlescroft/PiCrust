@@ -254,8 +254,6 @@ pub struct AppState {
     pub steering_mode: SteeringMode,
     pub follow_up_mode: SteeringMode,
     pub stats: SessionStats,
-    #[allow(dead_code)]
-    pub extension_statuses: Vec<ExtensionStatusItem>,
     pub subagent_runs: Vec<SubagentRunInfo>,
     pub tool_subagent_runs: Vec<SubagentRunInfo>,
     pub background_task_runs: Vec<SubagentRunInfo>,
@@ -377,7 +375,7 @@ impl AppState {
         }
         let temp_chat_ids = crate::client::local_store::load_active_temp_chat_ids(now_ms);
 
-        let chat_prefs = crate::app_settings::load_app_settings().chat;
+        let chat_prefs = settings_snapshot.chat;
         let archived_projects: HashSet<String> = chat_prefs.archived_projects.iter().cloned().collect();
         let archived_session_ids: HashSet<String> = chat_prefs.archived_session_ids.iter().cloned().collect();
 
@@ -430,8 +428,7 @@ impl AppState {
             }
         }
 
-        let initial_branch = resolve_git_branch(&cwd);
-
+        let initial_branch = None;
         let active_artifact_id = artifacts.first().map(|a| a.identifier.clone());
 
         let appearance = crate::themes::load_appearance_prefs();
@@ -442,27 +439,20 @@ impl AppState {
         let initial_locale = crate::themes::locale_from_prefs(&appearance.locale);
         let initial_send_shortcut = crate::themes::send_shortcut_from_prefs(&appearance.send_shortcut);
 
-        let chat_font_slider = cx.new(|_| SliderState::new().min(9.0).max(22.0).step(1.0).default_value(initial_chat_font_size));
-        let ui_font_slider = cx.new(|_| SliderState::new().min(5.0).max(21.0).step(1.0).default_value(initial_ui_font_size));
-        let preview_font_slider = cx.new(|_| SliderState::new().min(9.0).max(22.0).step(1.0).default_value(initial_preview_font_size));
-        let chat_width_slider = cx.new(|_| SliderState::new().min(756.0).max(1512.0).step(10.0).default_value(initial_chat_width));
-
-        cx.subscribe(&chat_font_slider, |this, _, ev: &SliderEvent, cx| {
-            let (SliderEvent::Change(val) | SliderEvent::Release(val)) = ev;
-            this.set_chat_font_size(val.start(), cx);
-        }).detach();
-        cx.subscribe(&ui_font_slider, |this, _, ev: &SliderEvent, cx| {
-            let (SliderEvent::Change(val) | SliderEvent::Release(val)) = ev;
-            this.set_ui_font_size(val.start(), cx);
-        }).detach();
-        cx.subscribe(&preview_font_slider, |this, _, ev: &SliderEvent, cx| {
-            let (SliderEvent::Change(val) | SliderEvent::Release(val)) = ev;
-            this.set_preview_font_size(val.start(), cx);
-        }).detach();
-        cx.subscribe(&chat_width_slider, |this, _, ev: &SliderEvent, cx| {
-            let (SliderEvent::Change(val) | SliderEvent::Release(val)) = ev;
-            this.set_chat_content_width(val.start(), cx);
-        }).detach();
+        macro_rules! make_slider {
+            ($min:expr, $max:expr, $step:expr, $val:expr, $setter:ident) => {{
+                let s = cx.new(|_| SliderState::new().min($min).max($max).step($step).default_value($val));
+                cx.subscribe(&s, |this, _, ev: &SliderEvent, cx| {
+                    let (SliderEvent::Change(v) | SliderEvent::Release(v)) = ev;
+                    this.$setter(v.start(), cx);
+                }).detach();
+                s
+            }};
+        }
+        let chat_font_slider = make_slider!(9.0, 22.0, 1.0, initial_chat_font_size, set_chat_font_size);
+        let ui_font_slider = make_slider!(5.0, 21.0, 1.0, initial_ui_font_size, set_ui_font_size);
+        let preview_font_slider = make_slider!(9.0, 22.0, 1.0, initial_preview_font_size, set_preview_font_size);
+        let chat_width_slider = make_slider!(756.0, 1512.0, 10.0, initial_chat_width, set_chat_content_width);
 
         let mut state = Self {
             client,
@@ -576,7 +566,6 @@ impl AppState {
             steering_mode: SteeringMode::All,
             follow_up_mode: SteeringMode::All,
             stats: initial_stats,
-            extension_statuses: Vec::new(),
             subagent_runs: Vec::new(),
             tool_subagent_runs: Vec::new(),
             background_task_runs: Vec::new(),
@@ -653,6 +642,7 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             smol::Timer::after(std::time::Duration::from_millis(250)).await;
             let _ = entity.update(cx, |this, cx| {
+                this.refresh_branch_async(cx);
                 this.refresh_from_sidecar(cx);
                 this.start_external_jsonl_watcher(cx);
                 this.start_sidecar_watchdog(cx);
@@ -916,6 +906,28 @@ impl AppState {
         map
     }
 
+    fn refresh_branch_async(&mut self, cx: &mut Context<Self>) {
+        if self.active_workspace_kind == WorkspaceKind::Chat {
+            self.active_branch = None;
+            if self.right_panel_tab == RightPanelTab::GitGraph {
+                self.close_right_tab(RightPanelTab::GitGraph, cx);
+            }
+            return;
+        }
+        let (cwd, entity) = (self.active_cwd.clone(), cx.entity().clone());
+        cx.spawn(async move |_, cx| {
+            let branch = smol::unblock(move || resolve_git_branch(&cwd)).await;
+            let _ = entity.update(cx, |this, cx| {
+                let changed = this.active_branch != branch;
+                this.active_branch = branch;
+                if this.active_branch.is_none() && this.right_panel_tab == RightPanelTab::GitGraph {
+                    this.close_right_tab(RightPanelTab::GitGraph, cx);
+                }
+                if changed { cx.notify(); }
+            });
+        }).detach();
+    }
+
     fn run_git_async(&self, args: Vec<String>, refresh_branch: bool, cx: &mut Context<Self>) {
         let (cwd, entity) = (self.active_cwd.clone(), cx.entity().clone());
         cx.spawn(async move |_, cx| {
@@ -932,17 +944,14 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn git_pull(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
-        let mut args = vec!["pull".to_string()];
+    fn git_remote_op(&mut self, op: &str, branch: Option<String>, refresh_branch: bool, cx: &mut Context<Self>) {
+        let mut args = vec![op.to_string()];
         if let Some(b) = branch { args.extend(["origin".to_string(), b]); }
-        self.run_git_async(args, true, cx);
+        self.run_git_async(args, refresh_branch, cx);
     }
 
-    pub fn git_push(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
-        let mut args = vec!["push".to_string()];
-        if let Some(b) = branch { args.extend(["origin".to_string(), b]); }
-        self.run_git_async(args, false, cx);
-    }
+    pub fn git_pull(&mut self, branch: Option<String>, cx: &mut Context<Self>) { self.git_remote_op("pull", branch, true, cx); }
+    pub fn git_push(&mut self, branch: Option<String>, cx: &mut Context<Self>) { self.git_remote_op("push", branch, false, cx); }
 
     pub fn delete_git_branch(&mut self, branch: String, cx: &mut Context<Self>) {
         self.run_git_async(vec!["branch".into(), "-D".into(), branch], true, cx);
@@ -1060,7 +1069,18 @@ impl AppState {
         });
     }
 
-    pub fn set_send_shortcut(&mut self, sc: SendShortcut, cx: &mut Context<Self>) { self.send_shortcut = sc; self.persist_appearance_only(); cx.notify(); }
+    pub fn set_send_shortcut(&mut self, v: SendShortcut, cx: &mut Context<Self>) { self.send_shortcut = v; self.persist_appearance_only(); cx.notify(); }
+    pub fn set_user_collapse_chars(&mut self, v: usize, cx: &mut Context<Self>) { self.user_collapse_chars = v; self.persist_appearance_only(); cx.notify(); }
+    pub fn set_notify_enabled(&mut self, v: bool, cx: &mut Context<Self>) { self.notify_enabled = v; self.persist_appearance_only(); cx.notify(); }
+    pub fn set_notify_sound(&mut self, v: bool, cx: &mut Context<Self>) { self.notify_sound = v; self.persist_appearance_only(); cx.notify(); }
+    pub fn set_thinking_expanded_default(&mut self, v: bool, cx: &mut Context<Self>) { self.thinking_expanded_default = v; self.persist_appearance_only(); cx.notify(); }
+    pub fn set_locale(&mut self, v: AppLocale, cx: &mut Context<Self>) { self.locale = v; self.persist_appearance_only(); cx.notify(); }
+    pub fn set_chat_font_size(&mut self, v: f32, cx: &mut Context<Self>) { self.chat_font_size = v.clamp(9.0, 22.0); self.persist_appearance_only(); cx.notify(); }
+    pub fn set_preview_font_size(&mut self, v: f32, cx: &mut Context<Self>) { self.preview_font_size = v.clamp(9.0, 22.0); self.persist_appearance_only(); cx.notify(); }
+    pub fn set_chat_content_width(&mut self, v: f32, cx: &mut Context<Self>) { self.chat_content_width = v.clamp(756.0, 1512.0); self.persist_appearance_only(); cx.notify(); }
+    pub fn set_light_theme(&mut self, name: SharedString, cx: &mut Context<Self>) { self.light_theme_name = name; self.persist_and_apply_appearance(cx); cx.notify(); }
+    pub fn set_dark_theme(&mut self, name: SharedString, cx: &mut Context<Self>) { self.dark_theme_name = name; self.persist_and_apply_appearance(cx); cx.notify(); }
+    pub fn mark_tasks_read(&mut self, cx: &mut Context<Self>) { self.has_unread_completed_tasks = false; cx.notify(); }
 
     pub fn set_core_mode(&mut self, mode: String, cx: &mut Context<Self>) {
         self.core_mode = mode;
@@ -1120,22 +1140,10 @@ impl AppState {
         else { self.todos = items.into_iter().filter(|t| !self.dismissed_todo_ids.contains(t.id.as_ref())).collect(); }
     }
 
-    pub fn set_user_collapse_chars(&mut self, chars: usize, cx: &mut Context<Self>) { self.user_collapse_chars = chars; self.persist_appearance_only(); cx.notify(); }
-    pub fn set_notify_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) { self.notify_enabled = enabled; self.persist_appearance_only(); cx.notify(); }
-    pub fn set_notify_sound(&mut self, sound: bool, cx: &mut Context<Self>) { self.notify_sound = sound; self.persist_appearance_only(); cx.notify(); }
-    pub fn set_thinking_expanded_default(&mut self, expanded: bool, cx: &mut Context<Self>) { self.thinking_expanded_default = expanded; self.persist_appearance_only(); cx.notify(); }
-
-    #[allow(dead_code)]
-    pub fn set_diff_view_mode(&mut self, mode: String, cx: &mut Context<Self>) { self.diff_view_mode = mode; self.persist_appearance_only(); cx.notify(); }
-
     pub fn persist_and_apply_appearance(&self, cx: &mut gpui_kit::App) {
         self.persist_appearance_only();
         crate::themes::apply_appearance(self.dark_mode, self.light_theme_name.as_ref(), self.dark_theme_name.as_ref(), cx);
     }
-
-    pub fn set_locale(&mut self, locale: AppLocale, cx: &mut Context<Self>) { self.locale = locale; self.persist_appearance_only(); cx.notify(); }
-    pub fn set_chat_font_size(&mut self, size: f32, cx: &mut Context<Self>) { self.chat_font_size = size.clamp(9.0, 22.0); self.persist_appearance_only(); cx.notify(); }
-    pub fn set_preview_font_size(&mut self, size: f32, cx: &mut Context<Self>) { self.preview_font_size = size.clamp(9.0, 22.0); self.persist_appearance_only(); cx.notify(); }
 
     pub fn load_artifact_versions(&mut self, session_id: &str, identifier: &str, cx: &mut Context<Self>) {
         let (sid, aid, client, entity) = (session_id.to_string(), identifier.to_string(), self.client.clone(), cx.entity().clone());
@@ -1163,18 +1171,12 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_chat_content_width(&mut self, width: f32, cx: &mut Context<Self>) { self.chat_content_width = width.clamp(756.0, 1512.0); self.persist_appearance_only(); cx.notify(); }
-
     pub fn set_theme_mode(&mut self, mode: String, cx: &mut Context<Self>) {
         self.theme_mode = mode.clone();
         if mode == "dark" { self.dark_mode = true; } else if mode == "light" { self.dark_mode = false; }
         self.persist_and_apply_appearance(cx);
         cx.notify();
     }
-
-    pub fn mark_tasks_read(&mut self, cx: &mut Context<Self>) { self.has_unread_completed_tasks = false; cx.notify(); }
-    pub fn set_light_theme(&mut self, name: SharedString, cx: &mut Context<Self>) { self.light_theme_name = name; self.persist_and_apply_appearance(cx); cx.notify(); }
-    pub fn set_dark_theme(&mut self, name: SharedString, cx: &mut Context<Self>) { self.dark_theme_name = name; self.persist_and_apply_appearance(cx); cx.notify(); }
 
     pub fn is_context_window_loading(&self) -> bool {
         self.stats.context_window.is_none()
@@ -1429,17 +1431,10 @@ impl AppState {
         let (client, entity, thinking_lvl) = (self.client.clone(), cx.entity().clone(), self.thinking_level);
         let model_pair = self.selected_model.as_ref().map(|m| (m.provider.clone(), m.id.clone()));
         cx.spawn(async move |_, cx| {
-            let model_sync = if let Some((p, m)) = model_pair.as_ref() {
-                let r = match client.set_session_model(&sid, p, m).await {
-                    Ok(_) => Ok(()),
-                    Err(_) => {
-                        smol::Timer::after(std::time::Duration::from_millis(150)).await;
-                        client.set_session_model(&sid, p, m).await.map(|_| ()).map_err(|e| anyhow::anyhow!("Failed to switch session model to {p}/{m}: {e}"))
-                    }
-                };
-                if r.is_ok() { let _ = client.set_thinking_level(&sid, thinking_lvl).await; }
-                r
-            } else { Ok(()) };
+            let model_sync = match model_pair.as_ref() {
+                Some((p, m)) => Self::sync_session_model_and_thinking(&client, &sid, p, m, thinking_lvl).await,
+                None => Ok(()),
+            };
             let res = match model_sync {
                 Ok(()) => client.send_agent_command(&sid, json!({ "type": "prompt", "message": crate::client::session_controller::IMPLICIT_CONTINUE_PROMPT })).await,
                 Err(err) => Err(err),
@@ -1646,12 +1641,63 @@ impl AppState {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn active_subagent_count(&self) -> usize {
-        self.active_subagent_runs()
-            .iter()
-            .filter(|r| r.is_active())
-            .count()
+    async fn sync_session_model_and_thinking(
+        client: &PiDaemonClient,
+        sid: &str,
+        provider: &str,
+        model_id: &str,
+        thinking: ThinkingLevel,
+    ) -> anyhow::Result<()> {
+        if client.set_session_model(sid, provider, model_id).await.is_err() {
+            smol::Timer::after(std::time::Duration::from_millis(150)).await;
+            client
+                .set_session_model(sid, provider, model_id)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to switch session model to {provider}/{model_id}: {e}"))?;
+        }
+        let _ = client.set_thinking_level(sid, thinking).await;
+        Ok(())
+    }
+
+    fn spawn_model_thinking_sync(&self, sid: String, provider: String, model_id: String, cx: &Context<Self>) {
+        if !self.sidecar_connected { return; }
+        let (client, tl) = (self.client.clone(), self.thinking_level);
+        cx.spawn(async move |_, _| {
+            if client.set_session_model(&sid, &provider, &model_id).await.is_ok() {
+                let _ = client.set_thinking_level(&sid, tl).await;
+            }
+        }).detach();
+    }
+
+    async fn fetch_settings_snapshot(client: &PiDaemonClient, cwd: &str) -> SettingsSnapshot {
+        let (enabled_models, auth, oauth, mcp, subagent_settings, subagents, skills, plugins, proxy) = futures::join!(
+            async { client.get_enabled_models(Some(cwd)).await.ok() },
+            async { client.get_auth_all_providers().await.ok() },
+            async { client.get_oauth_providers().await.ok() },
+            async { client.get_mcp(Some(cwd)).await.ok() },
+            async { client.get_subagent_settings().await.ok() },
+            async { client.get_subagents(Some(cwd)).await.ok() },
+            async { client.get_skills(Some(cwd)).await.ok() },
+            async { client.get_plugins(Some(cwd)).await.ok() },
+            async { client.get_network_proxy().await.ok() },
+        );
+        SettingsSnapshot { enabled_models, auth, oauth, mcp, subagent_settings, subagents, skills, plugins, proxy }
+    }
+
+    fn apply_settings_snapshot(&mut self, snap: SettingsSnapshot) {
+        if let Some(val) = snap.enabled_models { self.apply_enabled_models_response(&val); }
+        if let Some(val) = snap.auth { self.apply_auth_providers_response(&val); }
+        if let Some(val) = snap.oauth { self.apply_oauth_providers_response(&val); }
+        if let Some(val) = snap.mcp { self.apply_mcp_response(&val); }
+        if let Some(val) = snap.subagent_settings {
+            if let Some(en) = val.get("enabled").and_then(Value::as_bool) { self.subagent_built_in_enabled = en; }
+            if let Some(mc) = val.get("maxConcurrent").and_then(Value::as_u64) { self.subagent_max_concurrent = mc as usize; }
+        }
+        if let Some(val) = snap.subagents { self.apply_subagents_response(&val); }
+        if let Some(val) = snap.skills { self.apply_skills_response(&val); }
+        if let Some(val) = snap.plugins { self.apply_plugins_response(&val); }
+        self.settings_loading = false;
+        if let Some(val) = snap.proxy { self.apply_network_proxy_response(&val); }
     }
 
     pub fn refresh_from_sidecar(&mut self, cx: &mut Context<Self>) {
@@ -1692,29 +1738,36 @@ impl AppState {
                 return;
             }
 
-            let sessions_val = client.list_sessions(false).await.ok();
-            let running_val = client.get_json_path("/api/agent/running").await.ok();
-            let models_val = client.get_models(Some(&cwd_str)).await.ok();
-            let enabled_models_val = client.get_enabled_models(Some(&cwd_str)).await.ok();
-            let models_config_val = client.get_models_config().await.ok();
-            let auth_val = client.get_auth_all_providers().await.ok();
-            let oauth_val = client.get_oauth_providers().await.ok();
-            let artifacts_settings_val = client.get_artifacts_settings().await.ok();
-            let auto_title_settings_val = client.get_session_title_settings().await.ok();
-            let tasks_val = client.get_agent_tasks().await.ok();
-            let sched_val = client.get_scheduled_tasks().await.ok();
-            let mcp_val = client.get_mcp(Some(&cwd_str)).await.ok();
-            let skills_val = client.get_skills(Some(&cwd_str)).await.ok();
-            let plugins_val = client.get_plugins(Some(&cwd_str)).await.ok();
-            let subagent_settings_val = client.get_subagent_settings().await.ok();
-            let subagents_val = client.get_subagents(Some(&cwd_str)).await.ok();
-            let proxy_val = client.get_network_proxy().await.ok();
-            let artifacts_val = client.get_artifacts(None).await.ok();
-            let worktrees_val = client.list_worktrees(&cwd_str).await.ok();
-            let agent_state_val = match active_sid {
-                Some(ref sid) => client.get_agent_state(sid).await.ok(),
-                None => None,
-            };
+            let (
+                (sessions_val, running_val, models_val, models_config_val, artifacts_settings_val, auto_title_settings_val),
+                (tasks_val, sched_val, artifacts_val, worktrees_val, agent_state_val, settings_snap),
+            ) = futures::join!(
+                async {
+                    futures::join!(
+                        async { client.list_sessions(false).await.ok() },
+                        async { client.get_json_path("/api/agent/running").await.ok() },
+                        async { client.get_models(Some(&cwd_str)).await.ok() },
+                        async { client.get_models_config().await.ok() },
+                        async { client.get_artifacts_settings().await.ok() },
+                        async { client.get_session_title_settings().await.ok() },
+                    )
+                },
+                async {
+                    futures::join!(
+                        async { client.get_agent_tasks().await.ok() },
+                        async { client.get_scheduled_tasks().await.ok() },
+                        async { client.get_artifacts(None).await.ok() },
+                        async { client.list_worktrees(&cwd_str).await.ok() },
+                        async {
+                            match active_sid.as_deref() {
+                                Some(sid) => client.get_agent_state(sid).await.ok(),
+                                None => None,
+                            }
+                        },
+                        Self::fetch_settings_snapshot(&client, &cwd_str),
+                    )
+                }
+            );
 
             let _ = entity.update(cx, |this, cx| {
                 this.sidecar_connected = true;
@@ -1735,7 +1788,7 @@ impl AppState {
                 }
                 if let Some(val) = running_val { apply_ids(this, &val); }
                 if let Some(val) = models_val { this.apply_models_response(&val); }
-                if let Some(val) = enabled_models_val { this.apply_enabled_models_response(&val); }
+                this.apply_settings_snapshot(settings_snap);
                 if let Some(val) = models_config_val {
                     this.apply_models_config_response(&val);
                     this.enrich_thinking_levels_from_config();
@@ -1747,20 +1800,8 @@ impl AppState {
                 if let Some(en) = auto_title_settings_val.and_then(|v| v.get("enabled").and_then(Value::as_bool)) {
                     this.auto_title_enabled = en;
                 }
-                if let Some(val) = auth_val { this.apply_auth_providers_response(&val); }
-                if let Some(val) = oauth_val { this.apply_oauth_providers_response(&val); }
                 this.apply_tasks_response(tasks_val.as_ref().unwrap_or(&json!({ "tasks": [] })));
                 if let Some(val) = sched_val { this.apply_scheduled_tasks_response(&val); }
-                if let Some(val) = mcp_val { this.apply_mcp_response(&val); }
-                if let Some(val) = skills_val { this.apply_skills_response(&val); }
-                if let Some(val) = plugins_val { this.apply_plugins_response(&val); }
-                this.settings_loading = false;
-                if let Some(val) = subagent_settings_val {
-                    if let Some(en) = val.get("enabled").and_then(Value::as_bool) { this.subagent_built_in_enabled = en; }
-                    if let Some(mc) = val.get("maxConcurrent").and_then(Value::as_u64) { this.subagent_max_concurrent = mc as usize; }
-                }
-                if let Some(val) = subagents_val { this.apply_subagents_response(&val); }
-                if let Some(val) = proxy_val { this.apply_network_proxy_response(&val); }
                 if let Some(val) = artifacts_val { this.apply_artifacts_response(&val); }
                 if this.active_session_id == active_sid {
                     if let Some(arr) = worktrees_val.as_ref().and_then(|v| v.get("worktrees")).and_then(Value::as_array) {
@@ -1947,20 +1988,8 @@ impl AppState {
         }
         self.selected_model = visible.into_iter().next();
         self.clamp_thinking_level_to_model();
-        if let (Some(sid), Some(next_model)) =
-            (self.active_session_id.clone(), self.selected_model.clone())
-        {
-            if self.sidecar_connected {
-                let client = self.client.clone();
-                let clamped_lvl = self.thinking_level;
-                cx.spawn(async move |_, _| {
-                    let _ = client
-                        .set_session_model(&sid, &next_model.provider, &next_model.id)
-                        .await;
-                    let _ = client.set_thinking_level(&sid, clamped_lvl).await;
-                })
-                .detach();
-            }
+        if let (Some(sid), Some(next_model)) = (self.active_session_id.clone(), self.selected_model.clone()) {
+            self.spawn_model_thinking_sync(sid, next_model.provider, next_model.id, cx);
         }
     }
 
@@ -2564,6 +2593,20 @@ impl AppState {
         self.save_models_config_and_refresh(config, cx);
     }
 
+    async fn sync_deleted_model_config_to_sidecar(
+        client: &PiDaemonClient,
+        cwd_str: &str,
+        disable_payload: Option<Value>,
+        config: Value,
+    ) {
+        if let Some(payload) = disable_payload {
+            let _ = client.set_enabled_model(payload).await;
+        }
+        let _ = client.put_models_config(config).await;
+        let _ = client.set_enabled_model(json!({ "op": "prune", "cwd": cwd_str })).await;
+        let _ = client.refresh_model_catalog().await;
+    }
+
     pub fn delete_configured_provider(&mut self, provider_id: String, cx: &mut Context<Self>) {
         let del_key = format!("provider:{provider_id}");
         if !self.settings_deleting_keys.insert(del_key.clone()) { return; }
@@ -2581,12 +2624,8 @@ impl AppState {
                 let _ = crate::client::local_store::update_enabled_models_local(&json!({ "action": "set", "models": disable_refs, "enabled": false }));
             }
             if sidecar_connected {
-                if !disable_refs.is_empty() {
-                    let _ = client.set_enabled_model(json!({ "op": "provider", "provider": provider_id, "enabled": false, "cwd": cwd_str })).await;
-                }
-                let _ = client.put_models_config(config).await;
-                let _ = client.set_enabled_model(json!({ "op": "prune", "cwd": cwd_str })).await;
-                let _ = client.refresh_model_catalog().await;
+                let disable_payload = (!disable_refs.is_empty()).then(|| json!({ "op": "provider", "provider": provider_id, "enabled": false, "cwd": cwd_str }));
+                Self::sync_deleted_model_config_to_sidecar(&client, &cwd_str, disable_payload, config).await;
             }
             let local_cfg = crate::client::local_store::read_models_config_local();
             let _ = entity.update(cx, |s, cx| {
@@ -2634,10 +2673,12 @@ impl AppState {
         if self.sidecar_connected {
             let (client, cwd_str) = (self.client.clone(), self.active_cwd.to_string_lossy().into_owned());
             cx.spawn(async move |_, cx| {
-                let _ = client.set_enabled_model(json!({ "op": "models", "refs": [model_ref], "enabled": false, "cwd": cwd_str })).await;
-                let _ = client.put_models_config(config).await;
-                let _ = client.set_enabled_model(json!({ "op": "prune", "cwd": cwd_str })).await;
-                let _ = client.refresh_model_catalog().await;
+                Self::sync_deleted_model_config_to_sidecar(
+                    &client,
+                    &cwd_str,
+                    Some(json!({ "op": "models", "refs": [model_ref], "enabled": false, "cwd": cwd_str })),
+                    config,
+                ).await;
                 let _ = entity.update(cx, |s, cx| { s.settings_deleting_keys.remove(&del_key); s.refresh_from_sidecar(cx); });
             }).detach();
         } else {
@@ -3435,16 +3476,9 @@ impl AppState {
                 .or_else(|| self.extra_projects.first().cloned())
                 .unwrap_or_else(user_home);
         }
-        self.active_branch = if workspace_kind == WorkspaceKind::Chat {
-            None
-        } else {
-            resolve_git_branch(&self.active_cwd)
-        };
         let cwd = self.active_cwd.clone();
         self.restore_model_for_workspace(&cwd, cx);
-        if self.active_branch.is_none() && self.right_panel_tab == RightPanelTab::GitGraph {
-            self.close_right_tab(RightPanelTab::GitGraph, cx);
-        }
+        self.refresh_branch_async(cx);
         self.active_page = WorkspacePage::Chat;
         self.messages.clear();
         self.branch_siblings.clear();
@@ -3636,6 +3670,25 @@ impl AppState {
         self.messages = parsed;
     }
 
+    fn merge_session_artifacts(&mut self, session_id: &str, match_session: bool) {
+        for msg in &self.messages {
+            for art in extract_artifacts_from_markdown(&msg.content, Some(session_id)) {
+                let existing = self.artifacts.iter_mut().find(|a| {
+                    a.identifier == art.identifier
+                        && (!match_session || a.session_id.as_deref() == Some(session_id))
+                });
+                if let Some(ex) = existing {
+                    if ex.content != art.content {
+                        ex.previous_content = Some(std::mem::replace(&mut ex.content, art.content));
+                        ex.version += 1;
+                    }
+                } else {
+                    self.artifacts.push(art);
+                }
+            }
+        }
+    }
+
     pub fn select_session(&mut self, session_id: String, cx: &mut Context<Self>) {
         if self.active_session_id.as_deref() == Some(session_id.as_str()) && !self.messages.is_empty() {
             if self.active_page != WorkspacePage::Chat || self.focused_sub_run_id.is_some() {
@@ -3690,10 +3743,7 @@ impl AppState {
             self.active_workspace_kind = summary.workspace_kind.unwrap_or(WorkspaceKind::Project);
         }
         self.active_is_temp_chat = self.temp_chat_ids.contains(&session_id);
-        self.active_branch = (self.active_workspace_kind != WorkspaceKind::Chat).then(|| resolve_git_branch(&self.active_cwd)).flatten();
-        if self.active_branch.is_none() && self.right_panel_tab == RightPanelTab::GitGraph {
-            self.close_right_tab(RightPanelTab::GitGraph, cx);
-        }
+        self.refresh_branch_async(cx);
 
         self.messages.clear();
         self.branch_siblings.clear();
@@ -3725,17 +3775,7 @@ impl AppState {
             let resolved_ctx_win = self.selected_model.as_ref().and_then(|m| m.context_window).filter(|&w| w > 0);
             self.stats = compute_stats_from_jsonl(p, resolved_ctx_win);
             self.sync_stats_context_window();
-            let sid_ref = Some(session_id.as_str());
-            for msg in &self.messages {
-                for art in extract_artifacts_from_markdown(&msg.content, sid_ref) {
-                    if let Some(ex) = self.artifacts.iter_mut().find(|a| a.identifier == art.identifier) {
-                        ex.version += 1;
-                        ex.previous_content = Some(std::mem::replace(&mut ex.content, art.content));
-                    } else {
-                        self.artifacts.push(art);
-                    }
-                }
-            }
+            self.merge_session_artifacts(&session_id, false);
         } else {
             let cwd = self.active_cwd.clone();
             restored_local_model = self.restore_model_for_workspace(&cwd, cx);
@@ -3749,8 +3789,10 @@ impl AppState {
         self.session_state_loading = self.sidecar_connected;
         let (client, entity) = (self.client.clone(), cx.entity().clone());
         let task = cx.spawn(async move |_, cx| {
-            let result = client.get_session(&session_id).await;
-            let agent_state = client.get_agent_state(&session_id).await.ok();
+            let (result, agent_state) = futures::join!(
+                client.get_session(&session_id),
+                async { client.get_agent_state(&session_id).await.ok() },
+            );
             let _ = entity.update(cx, |this, cx| {
                 if this.controller.load_request_id != req_id { return; }
                 this.session_state_loading = false;
@@ -3770,18 +3812,7 @@ impl AppState {
                     }
                     this.sync_tool_subagent_runs_from_messages();
                     this.apply_payload_stats_and_ctx(&payload);
-                    for msg in &this.messages {
-                        for art in extract_artifacts_from_markdown(&msg.content, Some(&session_id)) {
-                            if let Some(ex) = this.artifacts.iter_mut().find(|a| a.identifier == art.identifier && a.session_id.as_deref() == Some(session_id.as_str())) {
-                                if ex.content != art.content {
-                                    ex.previous_content = Some(std::mem::replace(&mut ex.content, art.content));
-                                    ex.version += 1;
-                                }
-                            } else {
-                                this.artifacts.push(art);
-                            }
-                        }
-                    }
+                    this.merge_session_artifacts(&session_id, true);
                     if this.active_artifact_id.is_none() {
                         this.active_artifact_id = this.artifacts.iter()
                             .find(|a| a.session_id.as_deref() == Some(session_id.as_str()))
@@ -3809,14 +3840,9 @@ impl AppState {
                         (None, Some(_)) => true,
                         _ => false,
                     };
-                    if (stale || differs) && this.sidecar_connected && !this.is_agent_running {
+                    if (stale || differs) && !this.is_agent_running {
                         if let (Some(sid), Some(nm)) = (this.active_session_id.clone(), this.selected_model.clone()) {
-                            let (c2, tl) = (this.client.clone(), this.thinking_level);
-                            cx.spawn(async move |_, _| {
-                                if c2.set_session_model(&sid, &nm.provider, &nm.id).await.is_ok() {
-                                    let _ = c2.set_thinking_level(&sid, tl).await;
-                                }
-                            }).detach();
+                            this.spawn_model_thinking_sync(sid, nm.provider, nm.id, cx);
                         }
                     }
                 }
@@ -4076,8 +4102,10 @@ impl AppState {
             if let Some(sid) = self.active_session_id.clone() {
                 let (client, entity) = (self.client.clone(), cx.entity().clone());
                 cx.spawn(async move |_, cx| {
-                    let session_res = client.get_session(&sid).await;
-                    let state_res = client.get_agent_state(&sid).await.ok();
+                    let (session_res, state_res) = futures::join!(
+                        client.get_session(&sid),
+                        async { client.get_agent_state(&sid).await.ok() },
+                    );
                     let _ = entity.update(cx, |this, cx| {
                         if this.active_session_id.as_deref() == Some(sid.as_str()) && !this.is_agent_running {
                             if let Some(st_val) = state_res { this.apply_agent_state_response(&st_val); }
@@ -4720,7 +4748,7 @@ impl AppState {
             .unwrap_or(false)
             || self.dialog_queue.iter().any(|r| r.request_id == req.request_id);
 
-        let is_duplicate_content = self.pending_ui_request.as_ref().is_some_and(|p| {
+        let same_content = |p: &ExtensionUiRequest| {
             p.method == req.method
                 && p.title == req.title
                 && p.message == req.message
@@ -4730,17 +4758,10 @@ impl AppState {
                     .iter()
                     .zip(req.questions.iter())
                     .all(|(a, b)| a.question.trim().eq_ignore_ascii_case(b.question.trim()))
-        }) || self.dialog_queue.iter().any(|p| {
-            p.method == req.method
-                && p.title == req.title
-                && p.message == req.message
-                && p.options == req.options
-                && p.questions.len() == req.questions.len()
-                && p.questions
-                    .iter()
-                    .zip(req.questions.iter())
-                    .all(|(a, b)| a.question.trim().eq_ignore_ascii_case(b.question.trim()))
-        });
+        };
+        let is_duplicate_content =
+            self.pending_ui_request.as_ref().is_some_and(same_content)
+                || self.dialog_queue.iter().any(same_content);
 
         if !is_duplicate_id && !is_duplicate_content {
             if self.pending_ui_request.is_none() {
@@ -4910,18 +4931,8 @@ impl AppState {
         if let Some(next_model) = self.visible_picker_models().into_iter().next() {
             self.selected_model = Some(next_model.clone());
             self.clamp_thinking_level_to_model();
-            let clamped_lvl = self.thinking_level;
             if let Some(sid) = self.active_session_id.clone() {
-                if self.sidecar_connected {
-                    let client = self.client.clone();
-                    cx.spawn(async move |_, _| {
-                        let _ = client
-                            .set_session_model(&sid, &next_model.provider, &next_model.id)
-                            .await;
-                        let _ = client.set_thinking_level(&sid, clamped_lvl).await;
-                    })
-                    .detach();
-                }
+                self.spawn_model_thinking_sync(sid, next_model.provider, next_model.id, cx);
             }
         }
     }
@@ -5012,17 +5023,9 @@ impl AppState {
         .detach();
     }
 
-    pub fn show_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.show_toast_with_kind(ToastKind::Info, msg, cx);
-    }
-
-    pub fn show_success_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.show_toast_with_kind(ToastKind::Success, msg, cx);
-    }
-
-    pub fn show_error_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.show_toast_with_kind(ToastKind::Error, msg, cx);
-    }
+    pub fn show_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) { self.show_toast_with_kind(ToastKind::Info, msg, cx); }
+    pub fn show_success_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) { self.show_toast_with_kind(ToastKind::Success, msg, cx); }
+    pub fn show_error_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) { self.show_toast_with_kind(ToastKind::Error, msg, cx); }
 
     fn record_assistant_error(&mut self, err: String) {
         if let Some(last) = self.messages.last_mut() {
@@ -5107,30 +5110,6 @@ impl AppState {
         self.fork_session_impl(id, None, cx);
     }
 
-    #[allow(dead_code)]
-    pub fn create_scheduled_task_payload(
-        &mut self,
-        payload: Value,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.sidecar_connected {
-            let _ = crate::client::local_store::create_scheduled_task_local(&payload);
-            self.scheduled_tasks = crate::client::local_store::load_scheduled_tasks_local();
-            cx.notify();
-            return;
-        }
-        let client = self.client.clone();
-        let entity = cx.entity().clone();
-        cx.spawn(async move |_, cx| {
-            let _ = client.create_scheduled_task_payload(payload).await;
-            let _ = entity.update(cx, |s, cx| {
-                s.refresh_scheduled_tasks(cx);
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     pub fn set_thinking_level_choice(&mut self, level: ThinkingLevel, cx: &mut Context<Self>) {
         self.thinking_level = level;
         if let Some(sid) = self.active_session_id.clone() {
@@ -5187,29 +5166,10 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_auto_compaction(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.auto_compaction = enabled;
-        self.fire_agent_cmd(json!({ "type": "set_auto_compaction", "enabled": enabled }), cx);
-        cx.notify();
-    }
-
-    pub fn set_auto_retry(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.auto_retry = enabled;
-        self.fire_agent_cmd(json!({ "type": "set_auto_retry", "enabled": enabled }), cx);
-        cx.notify();
-    }
-
-    pub fn set_steering_mode(&mut self, mode: SteeringMode, cx: &mut Context<Self>) {
-        self.steering_mode = mode;
-        self.fire_agent_cmd(json!({ "type": "set_steering_mode", "mode": mode.as_str() }), cx);
-        cx.notify();
-    }
-
-    pub fn set_follow_up_mode(&mut self, mode: SteeringMode, cx: &mut Context<Self>) {
-        self.follow_up_mode = mode;
-        self.fire_agent_cmd(json!({ "type": "set_follow_up_mode", "mode": mode.as_str() }), cx);
-        cx.notify();
-    }
+    pub fn set_auto_compaction(&mut self, enabled: bool, cx: &mut Context<Self>) { self.auto_compaction = enabled; self.fire_agent_cmd(json!({ "type": "set_auto_compaction", "enabled": enabled }), cx); cx.notify(); }
+    pub fn set_auto_retry(&mut self, enabled: bool, cx: &mut Context<Self>) { self.auto_retry = enabled; self.fire_agent_cmd(json!({ "type": "set_auto_retry", "enabled": enabled }), cx); cx.notify(); }
+    pub fn set_steering_mode(&mut self, mode: SteeringMode, cx: &mut Context<Self>) { self.steering_mode = mode; self.fire_agent_cmd(json!({ "type": "set_steering_mode", "mode": mode.as_str() }), cx); cx.notify(); }
+    pub fn set_follow_up_mode(&mut self, mode: SteeringMode, cx: &mut Context<Self>) { self.follow_up_mode = mode; self.fire_agent_cmd(json!({ "type": "set_follow_up_mode", "mode": mode.as_str() }), cx); cx.notify(); }
 
     pub fn trigger_compact(&mut self, cx: &mut Context<Self>) {
         let Some(sid) = self.active_session_id.clone() else { return; };
@@ -5395,17 +5355,10 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             let result = match active_session {
                 Some(ref sid) => {
-                    let model_sync = if let (Some(p), Some(m)) = (provider.as_deref(), model_id.as_deref()) {
-                        let r = match client.set_session_model(sid, p, m).await {
-                            Ok(_) => Ok(()),
-                            Err(_) => {
-                                smol::Timer::after(std::time::Duration::from_millis(150)).await;
-                                client.set_session_model(sid, p, m).await.map(|_| ()).map_err(|e| anyhow::anyhow!("Failed to switch session model to {p}/{m}: {e}"))
-                            }
-                        };
-                        if r.is_ok() { let _ = client.set_thinking_level(sid, thinking_lvl_enum).await; }
-                        r
-                    } else { Ok(()) };
+                    let model_sync = match (provider.as_deref(), model_id.as_deref()) {
+                        (Some(p), Some(m)) => Self::sync_session_model_and_thinking(&client, sid, p, m, thinking_lvl_enum).await,
+                        _ => Ok(()),
+                    };
                     match model_sync {
                         Ok(()) => {
                             let mut cmd = json!({ "type": "prompt", "message": text });
@@ -5635,34 +5588,26 @@ impl AppState {
                 });
                 return;
             }
-            let enabled_models_val = client.get_enabled_models(Some(&cwd_str)).await.ok();
-            let auth_val = client.get_auth_all_providers().await.ok();
-            let oauth_val = client.get_oauth_providers().await.ok();
-            let mcp_val = client.get_mcp(Some(&cwd_str)).await.ok();
-            let subagent_settings_val = client.get_subagent_settings().await.ok();
-            let subagents_val = client.get_subagents(Some(&cwd_str)).await.ok();
-            let skills_val = client.get_skills(Some(&cwd_str)).await.ok();
-            let plugins_val = client.get_plugins(Some(&cwd_str)).await.ok();
-            let proxy_val = client.get_network_proxy().await.ok();
+            let snap = Self::fetch_settings_snapshot(&client, &cwd_str).await;
             let _ = entity.update(cx, |this, cx| {
                 this.sidecar_connected = true;
-                if let Some(val) = enabled_models_val { this.apply_enabled_models_response(&val); }
-                if let Some(val) = auth_val { this.apply_auth_providers_response(&val); }
-                if let Some(val) = oauth_val { this.apply_oauth_providers_response(&val); }
-                if let Some(val) = mcp_val { this.apply_mcp_response(&val); }
-                if let Some(val) = subagent_settings_val {
-                    if let Some(en) = val.get("enabled").and_then(Value::as_bool) { this.subagent_built_in_enabled = en; }
-                    if let Some(mc) = val.get("maxConcurrent").and_then(Value::as_u64) { this.subagent_max_concurrent = mc as usize; }
-                }
-                if let Some(val) = subagents_val { this.apply_subagents_response(&val); }
-                if let Some(val) = skills_val { this.apply_skills_response(&val); }
-                if let Some(val) = plugins_val { this.apply_plugins_response(&val); }
-                this.settings_loading = false;
-                if let Some(val) = proxy_val { this.apply_network_proxy_response(&val); }
+                this.apply_settings_snapshot(snap);
                 cx.notify();
             });
         }).detach();
     }
+}
+
+struct SettingsSnapshot {
+    enabled_models: Option<Value>,
+    auth: Option<Value>,
+    oauth: Option<Value>,
+    mcp: Option<Value>,
+    subagent_settings: Option<Value>,
+    subagents: Option<Value>,
+    skills: Option<Value>,
+    plugins: Option<Value>,
+    proxy: Option<Value>,
 }
 
 fn parse_thinking_level_str(raw: &str) -> Option<ThinkingLevel> {
@@ -5678,46 +5623,15 @@ fn parse_thinking_level_str(raw: &str) -> Option<ThinkingLevel> {
 }
 
 fn resolve_git_branch(cwd: &Path) -> Option<SharedString> {
-    let out = crate::client::hidden_command("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .ok()?;
-
-    if !out.status.success() || !out.stdout.starts_with(b"true") {
-        return None;
+    let run = |args: &[&str]| -> Option<String> {
+        let out = crate::client::hidden_command("git").arg("-C").arg(cwd).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    match run(&["branch", "--show-current"]) {
+        Some(b) if !b.is_empty() => Some(SharedString::from(b)),
+        Some(_) => run(&["rev-parse", "--short", "HEAD"]).filter(|h| !h.is_empty()).map(SharedString::from),
+        None => None,
     }
-
-    if let Ok(branch_out) = crate::client::hidden_command("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["branch", "--show-current"])
-        .output()
-    {
-        if branch_out.status.success() {
-            let b = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
-            if !b.is_empty() {
-                return Some(SharedString::from(b));
-            }
-        }
-    }
-
-    if let Ok(head_out) = crate::client::hidden_command("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-    {
-        if head_out.status.success() {
-            let h = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
-            if !h.is_empty() {
-                return Some(SharedString::from(h));
-            }
-        }
-    }
-
-    None
 }
 
 /// Inserts or updates a provider entry, preserving catalog metadata and the
