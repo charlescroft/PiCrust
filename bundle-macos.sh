@@ -36,8 +36,11 @@ if [[ -f "$SCRIPT_DIR/dist-sidecar/server.mjs" || -f "$SCRIPT_DIR/dist-sidecar/s
   cp "$SCRIPT_DIR/sidecar/api-sidecar.mjs" "$RESOURCES_DIR/sidecar/"
   cp "$SCRIPT_DIR/sidecar/router-utils.mjs" "$RESOURCES_DIR/sidecar/"
   cp "$SCRIPT_DIR/sidecar/pi-core-paths.mjs" "$RESOURCES_DIR/sidecar/"
-  [[ -f "$SCRIPT_DIR/dist-sidecar/server.mjs" ]] && cp "$SCRIPT_DIR/dist-sidecar/server.mjs" "$RESOURCES_DIR/sidecar/"
-  [[ -f "$SCRIPT_DIR/dist-sidecar/server.cjs" ]] && cp "$SCRIPT_DIR/dist-sidecar/server.cjs" "$RESOURCES_DIR/sidecar/"
+  if [[ -f "$SCRIPT_DIR/dist-sidecar/server.mjs" ]]; then
+    cp "$SCRIPT_DIR/dist-sidecar/server.mjs" "$RESOURCES_DIR/sidecar/"
+  else
+    cp "$SCRIPT_DIR/dist-sidecar/server.cjs" "$RESOURCES_DIR/sidecar/"
+  fi
 fi
 
 cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
