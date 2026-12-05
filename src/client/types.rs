@@ -15,18 +15,6 @@ pub enum ThinkingLevel {
 }
 
 impl ThinkingLevel {
-    #[allow(dead_code)]
-    pub fn all() -> &'static [Self] {
-        &[
-            Self::Off,
-            Self::Minimal,
-            Self::Low,
-            Self::Medium,
-            Self::High,
-            Self::XHigh,
-        ]
-    }
-
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -106,7 +94,6 @@ impl ToolPreset {
         }
     }
 
-    #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         match self {
             Self::None => "Chat only",
@@ -481,11 +468,6 @@ impl ArtifactKind {
             Self::Code => "Code",
         }
     }
-
-    #[allow(dead_code)]
-    pub fn uses_webview(&self) -> bool {
-        matches!(self, Self::Html | Self::React)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -792,17 +774,6 @@ impl SubagentRunInfo {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
-pub struct WindowGeometry {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    pub maximized: bool,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct SessionStats {
     pub input_tokens: u64,
@@ -816,50 +787,11 @@ pub struct SessionStats {
     pub has_context_usage: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ChatFontSize {
-    Small,
-    #[default]
-    Medium,
-    Large,
-}
-
-impl ChatFontSize {
-    pub fn all() -> &'static [Self] {
-        &[Self::Small, Self::Medium, Self::Large]
-    }
-
-    #[allow(dead_code)]
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Small => "Small",
-            Self::Medium => "Medium",
-            Self::Large => "Large",
-        }
-    }
-
-    pub fn px_value(&self) -> f32 {
-        match self {
-            Self::Small => 12.0,
-            Self::Medium => 13.0,
-            Self::Large => 14.0,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct TodoWidgetItem {
     pub id: SharedString,
     pub content: SharedString,
     pub done: bool,
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct ExtensionStatusItem {
-    pub key: SharedString,
-    pub text: SharedString,
-    pub command: Option<SharedString>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1129,126 +1061,31 @@ pub struct AgyLinkSettings {
     pub sync_account_customizations: bool,
 }
 
-fn default_agy_mode() -> String {
-    "sequential".to_string()
+macro_rules! default_val {
+    ($name:ident, $ty:ty, $val:expr) => {
+        fn $name() -> $ty { $val }
+    };
 }
 
-fn default_agy_permission() -> String {
-    "skip".to_string()
-}
-
-fn default_agy_warmup_windows() -> String {
-    "weekly".to_string()
-}
-
-fn default_agy_warmup_max_probes() -> u32 {
-    12
-}
-
-fn default_agy_image_effort() -> String {
-    "low".to_string()
-}
-
-fn default_agy_image_timeout_ms() -> u64 {
-    240_000
-}
-
-fn default_agy_image_retries() -> u32 {
-    1
-}
-
-fn default_agy_effective_compact_limit() -> u64 {
-    256_000
-}
-
-fn default_agy_model_api_max_retries() -> u32 {
-    3
-}
-
-fn default_agy_slim_prompt_rules() -> bool {
-    true
-}
-
-fn default_agy_prompt_max_bytes() -> u64 {
-    150_000
-}
-
-fn default_agy_true() -> bool {
-    true
-}
-
-fn default_agy_pool_reset_wait_ms() -> u64 {
-    900_000
-}
-
-fn default_agy_schedule_release_seconds() -> u32 {
-    10
-}
-
-fn default_agy_transport() -> String {
-    "acp".to_string()
-}
+default_val!(default_agy_mode, String, "sequential".to_string());
+default_val!(default_agy_permission, String, "skip".to_string());
+default_val!(default_agy_warmup_windows, String, "weekly".to_string());
+default_val!(default_agy_warmup_max_probes, u32, 12);
+default_val!(default_agy_image_effort, String, "low".to_string());
+default_val!(default_agy_image_timeout_ms, u64, 240_000);
+default_val!(default_agy_image_retries, u32, 1);
+default_val!(default_agy_effective_compact_limit, u64, 256_000);
+default_val!(default_agy_model_api_max_retries, u32, 3);
+default_val!(default_agy_slim_prompt_rules, bool, true);
+default_val!(default_agy_prompt_max_bytes, u64, 150_000);
+default_val!(default_agy_true, bool, true);
+default_val!(default_agy_pool_reset_wait_ms, u64, 900_000);
+default_val!(default_agy_schedule_release_seconds, u32, 10);
+default_val!(default_agy_transport, String, "acp".to_string());
 
 impl Default for AgyLinkSettings {
     fn default() -> Self {
-        Self {
-            agy_plugins_enabled: Vec::new(),
-            mode: default_agy_mode(),
-            proxy_url: String::new(),
-            permission_mode: default_agy_permission(),
-            default_effort: String::new(),
-            orchestrator_planner_model: String::new(),
-            orchestrator_planner_effort: String::new(),
-            orchestrator_executor_model: String::new(),
-            orchestrator_executor_effort: String::new(),
-            parallel_same_account: false,
-            max_concurrent: 0,
-            dispatch_timeout_minutes: 0,
-            dispatch_retries: 0,
-            suppress_agy_auto_update: false,
-            pool_wide_catalog: false,
-            auto_fallback_model: false,
-            hidden_models: Vec::new(),
-            selected_models: Vec::new(),
-            auto_warmup: false,
-            warmup_windows: default_agy_warmup_windows(),
-            warmup_daily_time: String::new(),
-            warmup_timezone: String::new(),
-            warmup_interval_hours: 0,
-            warmup_max_probes_per_run: default_agy_warmup_max_probes(),
-            image_model: String::new(),
-            image_effort: default_agy_image_effort(),
-            image_timeout_ms: default_agy_image_timeout_ms(),
-            image_retries: default_agy_image_retries(),
-            image_output_dir: String::new(),
-            image_tool: false,
-            plugins: Vec::new(),
-            auto_compact_override: 0,
-            effective_compact_limit: default_agy_effective_compact_limit(),
-            model_api_max_retries: default_agy_model_api_max_retries(),
-            slim_prompt_rules: default_agy_slim_prompt_rules(),
-            prompt_max_bytes: default_agy_prompt_max_bytes(),
-            native_subagents: default_agy_true(),
-            mac_file_auth_only: false,
-            pool_reset_wait_ms: default_agy_pool_reset_wait_ms(),
-            add_dirs: Vec::new(),
-            mcp_schema_doctor: default_agy_true(),
-            mcp_always_load_max_bytes: 0,
-            respect_external_sign_in: default_agy_true(),
-            show_orchestration: default_agy_true(),
-            schedule_release_seconds: default_agy_schedule_release_seconds(),
-            transport: default_agy_transport(),
-            acp_active_processes: 0,
-            acp_sessions: 0,
-            acp_draining_processes: 0,
-            acp_stray_processes: 0,
-            acp_slot_overwrite_detected_count: 0,
-            cache_stats: None,
-            sandbox: false,
-            agent: String::new(),
-            agy_settings: String::new(),
-            sync_account_customizations: false,
-        }
+        serde_json::from_str("{}").unwrap_or_else(|_| unreachable!())
     }
 }
 
@@ -1271,4 +1108,20 @@ pub struct AgyLinkState {
     pub settings: AgyLinkSettings,
     #[serde(default)]
     pub updated_at: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agy_link_settings_default_matches_serde_defaults() {
+        let s = AgyLinkSettings::default();
+        assert_eq!(s.mode, "sequential");
+        assert_eq!(s.permission_mode, "skip");
+        assert_eq!(s.transport, "acp");
+        assert!(s.mcp_schema_doctor);
+        assert!(s.native_subagents);
+        assert_eq!(s.schedule_release_seconds, 10);
+    }
 }
