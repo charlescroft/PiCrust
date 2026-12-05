@@ -13,6 +13,7 @@ use crate::chat::message_row::{CachedRowEntities, render_message_row};
 use crate::chat::questionnaire::QuestionnaireView;
 use crate::client::types::{ChatMessage, MessageRole, SubagentRunInfo, WorkspaceKind};
 use crate::i18n::{AppLocale, format_commas, tr};
+use gpui_kit::base::ScrollBounce;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle};
@@ -48,8 +49,7 @@ impl ConversationScrollerState {
         item_count: usize,
         cx: &mut Context<Self>,
     ) -> (ListState, Rc<Cell<(bool, usize)>>, Rc<Cell<usize>>) {
-        let list_state = ListState::new(item_count, ListAlignment::Top, LIST_OVERDRAW)
-            .with_uniform_item_height(px(80.));
+        let list_state = ListState::new(item_count, ListAlignment::Top, LIST_OVERDRAW);
         list_state.set_follow_mode(FollowMode::Tail);
 
         let last_key_cell = Rc::new(Cell::new((false, item_count.saturating_sub(1))));
@@ -110,6 +110,14 @@ impl ConversationScrollerState {
         self.list_state.is_following_tail()
     }
 
+    pub fn live_top_ix(&self) -> usize {
+        if self.is_scrolled_up() {
+            self.list_state.logical_scroll_top().item_ix
+        } else {
+            self.list_state.item_count().saturating_sub(1)
+        }
+    }
+
     /// Replaces `list_state` with a fresh `ListState` instance instead of mutating
     /// the previous `Rc<RefCell<ListStateInner>>` in place. Required when switching
     /// sessions so previously cached `ListState` handles stay isolated.
@@ -127,8 +135,26 @@ impl ConversationScrollerState {
         if old_range.start > old_range.end || old_range.end > item_count {
             return false;
         }
+        let neighbor = old_range.start.checked_sub(1);
+        let touches_start = old_range.start == 0;
         self.list_state.splice(old_range, count);
-        self.total_items_cell.set(self.list_state.item_count());
+        let new_count = self.list_state.item_count();
+        self.total_items_cell.set(new_count);
+
+        // Edge rows carry first/last vertical padding or earlier-messages banner; remeasure them on boundary changes.
+        if let Some(last) = new_count.checked_sub(1) {
+            self.list_state.remeasure_items(last..last + 1);
+            if let Some(prev) = neighbor.filter(|ix| *ix != last && *ix < new_count) {
+                self.list_state.remeasure_items(prev..prev + 1);
+            }
+        }
+        if touches_start {
+            for ix in [0, count] {
+                if ix < new_count {
+                    self.list_state.remeasure_items(ix..ix + 1);
+                }
+            }
+        }
         cx.notify();
         true
     }
@@ -136,6 +162,10 @@ impl ConversationScrollerState {
     pub fn append(&mut self, count: usize, cx: &mut Context<Self>) -> bool {
         let n = self.list_state.item_count();
         self.splice(n..n, count, cx)
+    }
+
+    pub fn prepend(&mut self, count: usize, cx: &mut Context<Self>) -> bool {
+        self.splice(0..0, count, cx)
     }
 
     pub fn remeasure(&mut self, cx: &mut Context<Self>) {
@@ -191,6 +221,10 @@ struct SessionPanelCache {
     row_cache: HashMap<u64, CachedRowEntities>,
     msg_ids: Vec<u64>,
     list_state: ListState,
+    last_scroll_key_cell: Rc<Cell<(bool, usize)>>,
+    total_items_cell: Rc<Cell<usize>>,
+    visible_top_ix: usize,
+    was_following: bool,
     turns: Vec<TurnLocation>,
     tail_sig: TailSig,
     font_size: f32,
@@ -265,7 +299,7 @@ impl ChatPanel {
         }
     }
 
-    fn remeasure_row_by_msg_id(&mut self, msg_id: u64, cx: &mut Context<Self>) {
+    pub(crate) fn remeasure_row_by_msg_id(&mut self, msg_id: u64, cx: &mut Context<Self>) {
         let idx_opt = self.app_state.read(cx).messages.iter().position(|m| m.id == msg_id);
         self.scroller.update(cx, |s, cx| {
             if !idx_opt.is_some_and(|idx| s.remeasure_items(idx..idx + 1, cx)) {
@@ -310,35 +344,35 @@ impl ChatPanel {
             let cur = e.expanded_tools.get(&tool_id).copied().unwrap_or(false);
             e.expanded_tools.insert(tool_id, !cur);
         }
-        self.scroller.update(cx, |s, cx| s.remeasure(cx));
+        self.remeasure_row_by_msg_id(msg_id, cx);
     }
 
     pub fn toggle_modified_files(&mut self, msg_id: u64, default_open: bool, cx: &mut Context<Self>) {
         if let Some(e) = self.row_cache.get_mut(&msg_id) {
             e.modified_files_open = Some(!e.modified_files_open.unwrap_or(default_open));
         }
-        self.scroller.update(cx, |s, cx| s.remeasure(cx));
+        self.remeasure_row_by_msg_id(msg_id, cx);
     }
 
     pub fn toggle_error_expanded(&mut self, msg_id: u64, default_open: bool, cx: &mut Context<Self>) {
         if let Some(e) = self.row_cache.get_mut(&msg_id) {
             e.error_expanded = Some(!e.error_expanded.unwrap_or(default_open));
         }
-        self.scroller.update(cx, |s, cx| s.remeasure(cx));
+        self.remeasure_row_by_msg_id(msg_id, cx);
     }
 
     pub fn toggle_user_expanded(&mut self, msg_id: u64, cx: &mut Context<Self>) {
         if let Some(e) = self.row_cache.get_mut(&msg_id) {
             e.user_expanded = !e.user_expanded;
         }
-        self.scroller.update(cx, |s, cx| s.remeasure(cx));
+        self.remeasure_row_by_msg_id(msg_id, cx);
     }
 
     pub fn toggle_subagent_notice_expanded(&mut self, msg_id: u64, cx: &mut Context<Self>) {
         if let Some(e) = self.row_cache.get_mut(&msg_id) {
             e.subagent_notice_expanded = Some(!e.subagent_notice_expanded.unwrap_or(true));
         }
-        self.scroller.update(cx, |s, cx| s.remeasure(cx));
+        self.remeasure_row_by_msg_id(msg_id, cx);
     }
 
     fn sync_scroller_with_messages(&mut self, app: &Entity<AppState>, cx: &mut Context<Self>) {
@@ -360,7 +394,7 @@ impl ChatPanel {
             let sid = state.active_session_id.clone();
             let font_sz = state.chat_font_size;
             let tail_sig = compute_tail_sig(state);
-            let top_ix = self.scroller.read(cx).visible_top_ix;
+            let top_ix = self.scroller.read(cx).live_top_ix();
             let keep_ids: Option<HashSet<u64>> = (self.row_cache.len() > 300).then(|| {
                 let mut ids = HashSet::new();
                 let tail_from = new_count.saturating_sub(60);
@@ -371,7 +405,12 @@ impl ChatPanel {
                 }
                 ids
             });
-            let structure_changed = sid != self.last_session_id || new_count != self.last_message_count;
+            let first_id_changed = sid == self.last_session_id
+                && new_count == self.last_message_count
+                && state.messages.first().map(|m| m.id) != self.cached_msg_ids.first().copied();
+            let structure_changed = sid != self.last_session_id
+                || new_count != self.last_message_count
+                || first_id_changed;
             let next_turns = structure_changed.then(|| collect_turn_locations(&state.messages));
             let next_msg_ids = structure_changed.then(|| state.messages.iter().map(|m| m.id).collect::<Vec<_>>());
             (new_count, sid, font_sz, tail_sig, keep_ids, next_turns, next_msg_ids)
@@ -384,12 +423,17 @@ impl ChatPanel {
 
         if sid != self.last_session_id {
             if let Some(prev_sid) = self.last_session_id.take() {
+                let sc = self.scroller.read(cx);
                 self.session_caches.insert(
                     prev_sid.clone(),
                     SessionPanelCache {
                         row_cache: std::mem::take(&mut self.row_cache),
                         msg_ids: std::mem::take(&mut self.cached_msg_ids),
-                        list_state: self.scroller.read(cx).list_state.clone(),
+                        list_state: sc.list_state.clone(),
+                        last_scroll_key_cell: sc.last_scroll_key_cell.clone(),
+                        total_items_cell: sc.total_items_cell.clone(),
+                        visible_top_ix: sc.live_top_ix(),
+                        was_following: sc.is_following_tail() || !sc.is_scrolled_up(),
                         turns: std::mem::take(&mut self.cached_turns),
                         tail_sig: self.last_tail_sig,
                         font_size: self.last_font_size,
@@ -417,6 +461,7 @@ impl ChatPanel {
                         }
                     }
                     let tail_changed = cached.tail_sig != tail_sig;
+                    let keep_at_tail = cached.was_following || cached.list_state.is_following_tail();
                     self.row_cache = remapped_rows;
                     self.cached_msg_ids = msg_ids;
                     self.cached_turns = cached.turns;
@@ -424,17 +469,19 @@ impl ChatPanel {
                     self.last_tail_sig = tail_sig;
                     self.scroller.update(cx, |s, cx| {
                         s.list_state = cached.list_state;
+                        s.last_scroll_key_cell = cached.last_scroll_key_cell;
+                        s.total_items_cell = cached.total_items_cell;
                         let count = s.list_state.item_count();
                         s.total_items_cell.set(count);
-                        s.set_scroll_pos(count.saturating_sub(1), !s.list_state.is_following_tail() && count > 1);
                         if cached.font_size != font_sz {
                             s.remeasure(cx);
                         } else if tail_changed && count > 0 {
                             let _ = s.remeasure_items(count - 1..count, cx);
-                            if s.is_following_tail() {
-                                s.scroll_to_end(cx);
-                            }
+                        }
+                        if keep_at_tail {
+                            s.scroll_to_end(cx);
                         } else {
+                            s.set_scroll_pos(cached.visible_top_ix.min(count.saturating_sub(1)), s.is_scrolled_up());
                             cx.notify();
                         }
                     });
@@ -455,30 +502,34 @@ impl ChatPanel {
 
         if new_count != self.last_message_count {
             let old_count = self.last_message_count;
+            let new_ids = next_msg_ids.unwrap_or_default();
+            let is_prepend = old_count > 0 && new_count > old_count && new_ids.ends_with(&self.cached_msg_ids);
             self.last_message_count = new_count;
             self.last_tail_sig = tail_sig;
             if let Some(t) = next_turns {
                 self.cached_turns = t;
             }
-            if let Some(ids) = next_msg_ids {
-                self.cached_msg_ids = ids;
-            }
+            self.cached_msg_ids = new_ids;
             if new_count > old_count {
                 let added = new_count - old_count;
-                let is_new_turn_start = app.read(cx).messages.last().is_some_and(|m| {
+                let is_new_turn_start = !is_prepend && app.read(cx).messages.last().is_some_and(|m| {
                     m.role == MessageRole::User
                         || (m.role == MessageRole::Assistant && m.is_streaming && m.content.is_empty() && m.thinking.is_empty())
                 });
                 self.scroller.update(cx, |s, cx| {
-                    let was_following = s.is_following_tail();
-                    let _ = s.append(added, cx);
-                    if is_new_turn_start || was_following {
-                        s.scroll_to_end(cx);
+                    let was_following = s.is_following_tail() || !s.is_scrolled_up();
+                    if is_prepend {
+                        let _ = s.prepend(added, cx);
+                    } else {
+                        let _ = s.append(added, cx);
+                        if is_new_turn_start || was_following {
+                            s.scroll_to_end(cx);
+                        }
                     }
                 });
             } else {
                 self.scroller.update(cx, |s, cx| {
-                    let was_following = s.is_following_tail();
+                    let was_following = s.is_following_tail() || !s.is_scrolled_up();
                     let _ = s.splice(new_count..old_count, 0, cx);
                     if new_count > 0 {
                         let _ = s.remeasure_items(new_count - 1..new_count, cx);
@@ -488,11 +539,30 @@ impl ChatPanel {
                     }
                 });
             }
+        } else if let Some(new_ids) = next_msg_ids {
+            self.cached_msg_ids = new_ids;
+            if let Some(t) = next_turns {
+                self.cached_turns = t;
+            }
+            self.last_tail_sig = tail_sig;
+            let valid_ids: HashSet<u64> = self.cached_msg_ids.iter().copied().collect();
+            self.row_cache.retain(|id, _| valid_ids.contains(id));
+            self.scroller.update(cx, |s, cx| {
+                let was_following = s.is_following_tail() || !s.is_scrolled_up();
+                let _ = s.remeasure_items(0..new_count, cx);
+                if was_following {
+                    s.scroll_to_end(cx);
+                }
+            });
         } else if new_count > 0 && tail_sig != self.last_tail_sig {
             self.last_tail_sig = tail_sig;
             let idx = new_count - 1;
             self.scroller.update(cx, |s, cx| {
+                let was_following = s.is_following_tail() || !s.is_scrolled_up();
                 let _ = s.remeasure_items(idx..idx + 1, cx);
+                if was_following {
+                    s.scroll_to_end(cx);
+                }
             });
         }
 
@@ -509,8 +579,10 @@ impl ChatPanel {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let total_turns = turns.len();
-        let top_item_ix = self.scroller.read(cx).visible_top_ix;
-        let is_at_tail = !self.scroller.read(cx).is_scrolled_up;
+        let (top_item_ix, is_at_tail) = {
+            let s = self.scroller.read(cx);
+            (s.live_top_ix(), !s.is_scrolled_up())
+        };
         let active_turn = if is_at_tail && total_turns > 0 {
             total_turns - 1
         } else {
@@ -980,10 +1052,21 @@ impl Render for ChatPanel {
             })
             .size_full().min_h_0();
 
-            let scroller_for_jump = self.scroller.clone();
+            let (scroller_for_bounce, scroller_for_jump) = (self.scroller.downgrade(), self.scroller.clone());
             div()
                 .relative().flex_1().min_h_0().w_full().overflow_hidden()
-                .child(div().id("conversation-viewport").size_full().min_h_0().child(list_el).vertical_scrollbar(&list_state))
+                .child(
+                    div()
+                        .id("conversation-viewport")
+                        .size_full().min_h_0()
+                        .child(
+                            ScrollBounce::new("conversation-bounce", &list_state, list_el)
+                                .on_scroll(move |_, cx| {
+                                    let _ = scroller_for_bounce.update(cx, |_, cx| cx.notify());
+                                }),
+                        )
+                        .vertical_scrollbar(&list_state),
+                )
                 .children(scrolled_up.then(|| {
                     div()
                         .absolute().left_0().right_0().bottom(rems(0.75)).flex().justify_center()
@@ -1137,5 +1220,23 @@ mod tests {
         assert_eq!(compute_nav_window(20, 19, usize::MAX), (12, 20));
         assert_eq!(compute_nav_window(20, 15, 12), (12, 20));
         assert_eq!(compute_nav_window(20, 12, 12), (5, 13));
+    }
+
+    #[test]
+    fn list_state_tail_follow_and_prepend_anchor_preserve_position() {
+        let state = ListState::new(10, ListAlignment::Top, LIST_OVERDRAW);
+        state.set_follow_mode(FollowMode::Tail);
+        assert!(state.is_following_tail());
+
+        // Single-row remeasure preserves tail-following instead of stopping or resetting anchor.
+        state.remeasure_items(9..10);
+        assert!(state.is_following_tail());
+
+        // Prepending earlier items shifts a manually scrolled anchor forward cleanly.
+        state.set_follow_mode(FollowMode::Normal);
+        state.scroll_to(ListOffset { item_ix: 3, offset_in_item: px(12.) });
+        state.splice(0..0, 5);
+        assert_eq!(state.item_count(), 15);
+        assert_eq!(state.logical_scroll_top().item_ix, 8);
     }
 }

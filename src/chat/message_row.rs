@@ -68,6 +68,19 @@ struct ModifiedFileSummary {
     patch: Option<SharedString>,
 }
 
+struct RowEnv {
+    font_px: f32,
+    is_turn_live: bool,
+    is_last_turn: bool,
+    locale: AppLocale,
+    thinking_expanded_default: bool,
+    is_agent_running: bool,
+    is_compacting: bool,
+    send_in_flight: bool,
+    forking_entry_id: Option<String>,
+    active_cwd: PathBuf,
+}
+
 // ── Shared UI & State Helpers ────────────────────────────────────────────────
 
 fn copy_with_toast(text: String, locale: AppLocale, window: &mut Window, cx: &mut App) {
@@ -94,6 +107,24 @@ fn card_shell(border: Hsla, bg: Hsla) -> Div {
 
 fn muted_xs(text: impl Into<SharedString>, cx: &App) -> Div {
     div().text_xs().text_color(cx.theme().muted_foreground).child(text.into())
+}
+
+fn accordion_header(
+    id: impl Into<ElementId>,
+    px_val: f32,
+    py_val: f32,
+    hover_bg: Hsla,
+    left: impl IntoElement,
+    right: impl IntoElement,
+) -> gpui_kit::Stateful<Div> {
+    h_flex().id(id).w_full().px(px(px_val)).py(px(py_val)).gap_2().items_center().justify_between()
+        .cursor_pointer().hover(move |s| s.bg(hover_bg)).child(left).child(right)
+}
+
+fn diff_stat_pair(added: usize, removed: usize, cx: &App) -> impl IntoElement {
+    h_flex().gap_2().items_center()
+        .child(div().text_xs().text_color(cx.theme().success).child(format!("+{}", format_commas(added))))
+        .child(div().text_xs().text_color(cx.theme().danger).child(format!("-{}", format_commas(removed))))
 }
 
 fn truncate_chars(s: &str, max: usize) -> Option<String> {
@@ -147,6 +178,13 @@ fn compact_action_button(id: impl Into<ElementId>, is_compacting: bool, app_stat
         .on_click(move |_, _, cx| { cx.stop_propagation(); app.update(cx, |s, cx| s.trigger_compact(cx)); })
 }
 
+fn copy_button(id: impl Into<ElementId>, text: String, xsmall: bool, with_label: bool, locale: AppLocale) -> Button {
+    let btn = Button::new(id).ghost().icon(IconName::Copy);
+    let btn = if xsmall { btn.xsmall().h(px(24.)) } else { btn.small().h(px(28.)) };
+    let btn = if with_label { btn.label(tr(locale, "chat.copy")) } else { btn.tooltip(tr(locale, "chat.copy")) };
+    btn.on_click(move |_, window, cx| { cx.stop_propagation(); copy_with_toast(text.clone(), locale, window, cx); })
+}
+
 fn plural_unit(locale: AppLocale, count: usize, zh_key: &'static str, en_one: &'static str, en_many: &'static str, use_commas: bool) -> String {
     let num = if use_commas { format_commas(count) } else { count.to_string() };
     if locale == AppLocale::ZhCn { format!("{num} {}", tr(locale, zh_key)) }
@@ -161,6 +199,21 @@ fn styled_markdown_view(tv: &Entity<TextViewState>, raw_text: &str, font_px: f32
     style.highlight_theme = cx.theme().highlight_theme.clone();
     let view = TextView::new(tv).style(style).selectable(true);
     if raw_text.contains('$') || raw_text.contains("mermaid") { with_plugins(view) } else { view }
+}
+
+fn sub_markdown_box(tv: &Entity<TextViewState>, raw_text: &str, font_px: f32, gap_rems: f32, cx: &App) -> Div {
+    let sub_font = (font_px - 1.0).max(11.0);
+    div().w_full().min_w_0().font_family(cx.theme().font_family.clone()).text_size(px(sub_font))
+        .line_height(rems(1.5)).text_color(cx.theme().muted_foreground)
+        .child(styled_markdown_view(tv, raw_text, sub_font, gap_rems, cx))
+}
+
+fn collect_row_images(msg: &ChatMessage, include_md: bool) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = msg.attachments.iter().filter(|a| a.is_image()).filter_map(|a| a.local_path.clone()).collect();
+    if include_md && msg.content.contains("![") {
+        for p in extract_markdown_local_images(&msg.content) { if !paths.contains(&p) { paths.push(p); } }
+    }
+    paths
 }
 
 // ── Top-level Row Dispatch ───────────────────────────────────────────────────
@@ -196,8 +249,8 @@ pub fn render_message_row(
         row_cache.last_raw_content.clone_from(&msg.content);
         row_cache.last_text_len = msg.content.len();
         if display_md.as_ref() != row_cache.last_text_snapshot.as_str() {
-            if let Some(delta) = display_md.strip_prefix(row_cache.last_text_snapshot.as_str()) {
-                if !delta.is_empty() { row_cache.text_state.update(cx, |s, cx| s.push_str(delta, cx)); }
+            if let Some(delta) = display_md.strip_prefix(row_cache.last_text_snapshot.as_str()).filter(|d| !d.is_empty()) {
+                row_cache.text_state.update(cx, |s, cx| s.push_str(delta, cx));
             } else {
                 row_cache.text_state.update(cx, |s, cx| s.set_text(display_md.as_ref(), cx));
             }
@@ -207,48 +260,49 @@ pub fn render_message_row(
 
     if row_cache.last_find_query != find_query {
         row_cache.last_find_query = find_query.to_string();
-        if !find_query.is_empty() {
-            let (warn_bg, q_lower) = (cx.theme().warning.opacity(0.35), find_query.to_lowercase());
-            row_cache.text_state.update(cx, |state, cx| {
-                let lower = state.rendered_text().as_str().to_lowercase();
-                let ranges: Vec<RangeHighlight> = lower.match_indices(&q_lower).map(|(s, f)| RangeHighlight::new(s..s + f.len(), warn_bg)).collect();
-                let _ = state.set_range_highlights(ranges, cx);
-            });
-        } else {
-            row_cache.text_state.update(cx, |state, cx| { let _ = state.set_range_highlights(Vec::new(), cx); });
-        }
+        let (warn_bg, q_lower) = (cx.theme().warning.opacity(0.35), find_query.to_lowercase());
+        row_cache.text_state.update(cx, |state, cx| {
+            let ranges = if q_lower.is_empty() { Vec::new() } else {
+                state.rendered_text().as_str().to_lowercase().match_indices(&q_lower)
+                    .map(|(s, f)| RangeHighlight::new(s..s + f.len(), warn_bg)).collect()
+            };
+            let _ = state.set_range_highlights(ranges, cx);
+        });
     }
 
-    let (is_turn_live, is_last_turn, font_px, locale, user_collapse_chars, repeated_occ, max_w) = {
+    let (env, user_collapse_chars, repeated_occ, max_w) = {
         let s = app_state.read(cx);
         let is_last = s.messages.last().map(|m| m.id) == Some(msg.id);
-        (
-            msg.is_streaming || (is_last && (s.is_agent_running || s.is_compacting)),
-            is_last, s.chat_font_size, s.locale, s.user_collapse_chars,
-            repeated_scheduled_prompt_occurrence(msg, &s.messages, &s.scheduled_tasks),
-            s.chat_content_width,
-        )
+        let env = RowEnv {
+            font_px: s.chat_font_size,
+            is_turn_live: msg.is_streaming || (is_last && (s.is_agent_running || s.is_compacting)),
+            is_last_turn: is_last,
+            locale: s.locale,
+            thinking_expanded_default: s.thinking_expanded_default,
+            is_agent_running: s.is_agent_running,
+            is_compacting: s.is_compacting,
+            send_in_flight: s.controller.send_in_flight,
+            forking_entry_id: s.forking_entry_id.clone(),
+            active_cwd: s.active_cwd.clone(),
+        };
+        (env, s.user_collapse_chars, repeated_scheduled_prompt_occurrence(msg, &s.messages, &s.scheduled_tasks), s.chat_content_width)
     };
 
-    let inner = if matches!(msg.role, MessageRole::User | MessageRole::Notice | MessageRole::System) {
-        if let Some(parsed) = parse_subagent_notice(&msg.content) {
-            render_subagent_notice_card(msg, parsed, row_cache, locale, cx)
-        } else {
-            match msg.role {
-                MessageRole::User => match repeated_occ {
-                    Some(n) if !row_cache.user_expanded => render_repeated_scheduled_divider(msg, n, locale, cx),
-                    Some(n) => v_flex().gap_1p5().min_w_0()
-                        .child(render_repeated_scheduled_expanded_header(msg.id, n, locale, cx))
-                        .child(render_user_row(msg, row_cache, user_collapse_chars, font_px, locale, app_state, cx))
-                        .into_any_element(),
-                    None => render_user_row(msg, row_cache, user_collapse_chars, font_px, locale, app_state, cx),
-                },
-                MessageRole::System | MessageRole::Notice => render_notice_row(msg, row_cache, font_px, locale, cx),
-                MessageRole::Assistant => unreachable!(),
-            }
-        }
+    let inner = if let Some(parsed) = parse_subagent_notice(&msg.content).filter(|_| msg.role != MessageRole::Assistant) {
+        render_subagent_notice_card(msg, parsed, row_cache, env.locale, cx)
     } else {
-        render_assistant_row(msg, row_cache, font_px, is_turn_live, is_last_turn, locale, app_state, window, cx)
+        match msg.role {
+            MessageRole::User => match repeated_occ {
+                Some(n) if !row_cache.user_expanded => render_repeated_scheduled_divider(msg, n, env.locale, cx),
+                Some(n) => v_flex().gap_1p5().min_w_0()
+                    .child(render_repeated_scheduled_expanded_header(msg.id, n, env.locale, cx))
+                    .child(render_user_row(msg, row_cache, user_collapse_chars, env.font_px, env.locale, app_state, cx))
+                    .into_any_element(),
+                None => render_user_row(msg, row_cache, user_collapse_chars, env.font_px, env.locale, app_state, cx),
+            },
+            MessageRole::System | MessageRole::Notice => render_notice_row(msg, row_cache, env.font_px, env.locale, cx),
+            MessageRole::Assistant => render_assistant_row(msg, row_cache, &env, app_state, window, cx),
+        }
     };
 
     div().w_full().px_6().py_1p5().font_family(cx.theme().font_family.clone())
@@ -268,17 +322,13 @@ fn render_user_row(
     cx: &mut Context<crate::chat::ChatPanel>,
 ) -> AnyElement {
     let mut stack = v_flex().gap_2().min_w_0();
-    if !msg.attachments.is_empty() {
-        let img_paths: Vec<PathBuf> = msg.attachments.iter().filter(|a| a.is_image()).filter_map(|a| a.local_path.clone()).collect();
-        if !img_paths.is_empty() {
-            stack = stack.child(render_image_gallery(msg.id, &img_paths, 200.0, app_state, cx));
-        }
-        let non_images: Vec<_> = msg.attachments.iter().enumerate().filter(|(_, a)| !a.is_image() || a.local_path.is_none()).collect();
-        if !non_images.is_empty() {
-            stack = stack.child(h_flex().gap_2().flex_wrap().children(non_images.into_iter().map(|(i, att)| {
-                Attachment::new().id(("att", msg.id * 100 + i as u64)).content(AttachmentContent::new().title(AttachmentTitle::new(att.name.clone())))
-            })));
-        }
+    let img_paths = collect_row_images(msg, false);
+    if !img_paths.is_empty() { stack = stack.child(render_image_gallery(msg.id, &img_paths, 200.0, app_state, cx)); }
+    let non_images: Vec<_> = msg.attachments.iter().enumerate().filter(|(_, a)| !a.is_image() || a.local_path.is_none()).collect();
+    if !non_images.is_empty() {
+        stack = stack.child(h_flex().gap_2().flex_wrap().children(non_images.into_iter().map(|(i, att)| {
+            Attachment::new().id(("att", msg.id * 100 + i as u64)).content(AttachmentContent::new().title(AttachmentTitle::new(att.name.clone())))
+        })));
     }
 
     let total_chars = if user_collapse_chars > 0 && msg.content.len() > user_collapse_chars { msg.content.chars().count() } else { 0 };
@@ -294,22 +344,19 @@ fn render_user_row(
         div().text_size(px(font_px)).line_height(rems(1.65)).font_family(cx.theme().font_family.clone())
             .text_color(cx.theme().foreground).child(SharedString::from(shown_text)),
     );
-
     if can_collapse {
         let msg_id = msg.id;
         let btn_label = if is_expanded { tr(locale, "chat.collapseUserMsg").to_string() }
             else { format!("{} ({} {})", tr(locale, "chat.expandUserMsg"), format_commas(total_chars), tr(locale, "chat.charsSuffix")) };
         stack = stack.child(h_flex().justify_end().child(
-            Button::new(("user-collapse", msg.id)).ghost().xsmall()
-                .icon(if is_expanded { IconName::ChevronUp } else { IconName::ChevronDown }).label(btn_label)
+            Button::new(("user-collapse", msg.id)).ghost().xsmall().icon(if is_expanded { IconName::ChevronUp } else { IconName::ChevronDown }).label(btn_label)
                 .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_user_expanded(msg_id, cx))),
         ));
     }
 
-    let (copy_text, edit_text, entry_id_edit, app_edit) = (msg.content.clone(), msg.content.clone(), msg.entry_id.clone(), app_state.clone());
+    let (edit_text, entry_id_edit, app_edit) = (msg.content.clone(), msg.entry_id.clone(), app_state.clone());
     let mut footer_row = h_flex().items_center().gap_1p5()
-        .child(Button::new(("copy-user", msg.id)).ghost().small().h(px(24.)).icon(IconName::Copy).label(tr(locale, "chat.copy"))
-            .on_click(move |_, window, cx| copy_with_toast(copy_text.clone(), locale, window, cx)))
+        .child(copy_button(("copy-user", msg.id), msg.content.clone(), true, true, locale))
         .child(Button::new(("edit-user", msg.id)).ghost().small().h(px(24.)).icon(IconName::Undo2).label(tr(locale, "chat.edit"))
             .tooltip(tr(locale, "chat.editResendTooltip"))
             .on_click(move |_, _, cx| {
@@ -336,8 +383,7 @@ fn extract_markdown_local_images(md: &str) -> Vec<PathBuf> {
                     let cand = if let Some(rest) = raw.strip_prefix("file://") { PathBuf::from(rest.replace("%20", " ")) }
                         else if raw.starts_with('/') { PathBuf::from(raw) }
                         else { PathBuf::new() };
-                    if !cand.as_os_str().is_empty()
-                        && crate::client::session_controller::image_mime_for_path(&cand).is_some()
+                    if !cand.as_os_str().is_empty() && crate::client::session_controller::image_mime_for_path(&cand).is_some()
                         && cand.exists() && !out.contains(&cand)
                     {
                         out.push(cand);
@@ -378,8 +424,7 @@ fn render_notice_row(msg: &ChatMessage, row_cache: &mut CachedRowEntities, font_
 // ── Compaction Card ──────────────────────────────────────────────────────────
 
 fn render_compaction_file_list(title: String, files: &[String], icon: IconName, icon_color: Hsla, cx: &App) -> Div {
-    v_flex().gap_1()
-        .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(title))
+    v_flex().gap_1().child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(title))
         .children(files.iter().map(|f| {
             h_flex().gap_1p5().items_center()
                 .child(Icon::new(icon.clone()).xsmall().text_color(icon_color))
@@ -402,34 +447,26 @@ fn render_compaction_step_card(
     if is_open && !c.summary_markdown.trim().is_empty() {
         ensure_cached_markdown(&mut row_cache.compaction_states, step_idx, &c.summary_markdown, None, cx);
     }
-    let title_label = tr(locale, if c.is_running { "chat.compacting" } else { "chat.compaction" });
-    let tok_badge = c.tokens_before.map(|t| format!("{} tok", format_tokens_km(t)));
     let step_key = msg_id * 1000 + step_idx as u64;
-
-    let header = h_flex().id(("compact-hdr", step_key)).w_full().items_center().justify_between()
-        .gap_2().px_2p5().py_1p5().cursor_pointer().hover(|s| s.bg(cx.theme().secondary))
-        .on_click(cx.listener(move |panel, _, _, cx| { panel.toggle_compaction_step(msg_id, step_idx, default_open, cx); cx.notify(); }))
-        .child(h_flex().flex_1().min_w_0().items_center().gap_2()
+    let header = accordion_header(
+        ("compact-hdr", step_key), 10.0, 6.0, cx.theme().secondary,
+        h_flex().flex_1().min_w_0().items_center().gap_2()
             .child(icon_box_16(if c.is_running { Spinner::new().xsmall().into_any_element() } else { Icon::new(IconName::Minimize).xsmall().into_any_element() }))
-            .child(div().text_xs().font_semibold().line_height(px(16.)).text_color(cx.theme().foreground).child(title_label))
-            .child(div().flex_1().min_w_0().text_xs().line_height(px(16.)).text_color(cx.theme().muted_foreground).truncate().child(tr(locale, "chat.compactionHint"))))
-        .child(h_flex().flex_shrink_0().items_center().gap_1p5()
-            .children(tok_badge.map(|b| Tag::secondary().small().child(SharedString::from(b))))
-            .child(icon_box_16(chevron_icon(is_open, false).into_any_element())));
+            .child(div().text_xs().font_semibold().line_height(px(16.)).text_color(cx.theme().foreground)
+                .child(tr(locale, if c.is_running { "chat.compacting" } else { "chat.compaction" })))
+            .child(div().flex_1().min_w_0().text_xs().line_height(px(16.)).text_color(cx.theme().muted_foreground).truncate().child(tr(locale, "chat.compactionHint"))),
+        h_flex().flex_shrink_0().items_center().gap_1p5()
+            .children(c.tokens_before.map(|t| Tag::secondary().small().child(SharedString::from(format!("{} tok", format_tokens_km(t))))))
+            .child(icon_box_16(chevron_icon(is_open, false).into_any_element())),
+    ).on_click(cx.listener(move |panel, _, _, cx| { panel.toggle_compaction_step(msg_id, step_idx, default_open, cx); cx.notify(); }));
 
-    let mut card = card_shell(cx.theme().primary.opacity(0.35), cx.theme().background).child(header);
+    let card = card_shell(cx.theme().primary.opacity(0.35), cx.theme().background).child(header);
     if !is_open || c.summary_markdown.trim().is_empty() { return card.into_any_element(); }
 
     let mut body = v_flex().w_full().min_w_0().px_3().py_2p5().gap_2().border_t_1().border_color(cx.theme().border);
     if let Some((_, tv)) = row_cache.compaction_states.get(&step_idx) {
-        let sub_font = (font_px - 1.0).max(11.0);
-        body = body.child(
-            div().w_full().min_w_0().font_family(cx.theme().font_family.clone()).text_size(px(sub_font))
-                .line_height(rems(1.55)).text_color(cx.theme().muted_foreground)
-                .child(styled_markdown_view(tv, &c.summary_markdown, sub_font, 0.75, cx)),
-        );
+        body = body.child(sub_markdown_box(tv, &c.summary_markdown, font_px, 0.75, cx));
     }
-
     if !c.read_files.is_empty() || !c.modified_files.is_empty() {
         let files_open = row_cache.compaction_files_open.get(&step_idx).copied().unwrap_or(false);
         let meta = [
@@ -438,67 +475,58 @@ fn render_compaction_step_card(
         ].into_iter().flatten().collect::<Vec<_>>().join(", ");
 
         let mut files_section = v_flex().w_full().pt_2().border_t_1().border_color(cx.theme().border.opacity(0.6)).child(
-            h_flex().id(("compact-files-hdr", step_key)).w_full().items_center().justify_between()
-                .cursor_pointer().p_1().rounded_sm().hover(|s| s.bg(cx.theme().secondary))
-                .on_click(cx.listener(move |panel, _, _, cx| { panel.toggle_compaction_files(msg_id, step_idx, cx); cx.notify(); }))
-                .child(h_flex().gap_1p5().items_center()
-                    .child(Icon::new(IconName::Folder).xsmall().text_color(cx.theme().muted_foreground))
-                    .child(div().text_xs().font_medium().text_color(cx.theme().foreground).child(format!("{} ({meta})", tr(locale, "chat.fileContext")))))
-                .child(chevron_icon(files_open, false).text_color(cx.theme().muted_foreground)),
+            accordion_header(
+                ("compact-files-hdr", step_key), 4.0, 4.0, cx.theme().secondary,
+                h_flex().gap_1p5().items_center().child(Icon::new(IconName::Folder).xsmall().text_color(cx.theme().muted_foreground))
+                    .child(div().text_xs().font_medium().text_color(cx.theme().foreground).child(format!("{} ({meta})", tr(locale, "chat.fileContext")))),
+                chevron_icon(files_open, false).text_color(cx.theme().muted_foreground),
+            ).rounded_sm().on_click(cx.listener(move |panel, _, _, cx| { panel.toggle_compaction_files(msg_id, step_idx, cx); cx.notify(); })),
         );
         if files_open {
             let mut files_body = v_flex().w_full().gap_2().pt_1().pl_4();
-            if !c.modified_files.is_empty() {
-                files_body = files_body.child(render_compaction_file_list(
-                    format!("{} ({})", tr(locale, "chat.modifiedFiles"), c.modified_files.len()), &c.modified_files, IconName::File, cx.theme().primary, cx));
-            }
-            if !c.read_files.is_empty() {
-                files_body = files_body.child(render_compaction_file_list(
-                    format!("{} ({})", tr(locale, "chat.readFiles"), c.read_files.len()), &c.read_files, IconName::FileText, cx.theme().muted_foreground, cx));
+            for (files, title_key, icon, color) in [
+                (&c.modified_files, "chat.modifiedFiles", IconName::File, cx.theme().primary),
+                (&c.read_files, "chat.readFiles", IconName::FileText, cx.theme().muted_foreground),
+            ] {
+                if !files.is_empty() {
+                    files_body = files_body.child(render_compaction_file_list(format!("{} ({})", tr(locale, title_key), files.len()), files, icon, color, cx));
+                }
             }
             files_section = files_section.child(files_body);
         }
         body = body.child(files_section);
     }
-
-    card = card.child(body);
-    card.into_any_element()
+    card.child(body).into_any_element()
 }
 
 // ── Assistant Row & Section Helpers ──────────────────────────────────────────
 
-#[allow(clippy::too_many_arguments)]
 fn render_process_group(
     msg: &ChatMessage,
     row_cache: &mut CachedRowEntities,
-    font_px: f32,
-    is_turn_live: bool,
-    thinking_expanded_default: bool,
-    locale: AppLocale,
+    env: &RowEnv,
     app_state: &Entity<AppState>,
     window: &mut Window,
     cx: &mut Context<crate::chat::ChatPanel>,
 ) -> AnyElement {
+    let (font_px, is_turn_live, thinking_expanded_default, locale) =
+        (env.font_px, env.is_turn_live, env.thinking_expanded_default, env.locale);
     let default_process_open = thinking_expanded_default || is_turn_live;
     let (process_open, msg_id) = (row_cache.process_group_open.unwrap_or(default_process_open), msg.id);
-    let (tool_count, compaction_count) = (
-        msg.tool_calls.len(),
-        msg.process_steps.iter().filter(|s| matches!(s, ProcessStep::Compaction(_))).count(),
-    );
-
-    let mut summary_parts = vec![
-        tr(locale, "chat.processDetails").to_string(),
-        plural_unit(locale, msg.process_message_count.max(1), "chat.messagesUnit", "1 message", "messages", true),
-    ];
-    if tool_count > 0 { summary_parts.push(plural_unit(locale, tool_count, "chat.toolCallsUnit", "1 tool call", "tool calls", true)); }
-    if compaction_count > 0 { summary_parts.push(plural_unit(locale, compaction_count, "chat.compactionsSuffix", "1 compaction", "compactions", false)); }
+    let (tool_count, compaction_count) = (msg.tool_calls.len(), msg.process_steps.iter().filter(|s| matches!(s, ProcessStep::Compaction(_))).count());
 
     let waiting = is_turn_live && msg.process_steps.is_empty() && msg.thinking.is_empty() && msg.tool_calls.is_empty() && msg.content.is_empty();
     let process_label = if waiting {
-        let sending = msg.timestamp.as_ref() == "sending" || app_state.read(cx).controller.send_in_flight;
+        let sending = msg.timestamp.as_ref() == "sending" || env.send_in_flight;
         tr(locale, if sending { "chat.sendingStatus" } else { "chat.connectingStatus" }).to_string()
     } else {
-        summary_parts.join(" · ")
+        let mut parts = vec![
+            tr(locale, "chat.processDetails").to_string(),
+            plural_unit(locale, msg.process_message_count.max(1), "chat.messagesUnit", "1 message", "messages", true),
+        ];
+        if tool_count > 0 { parts.push(plural_unit(locale, tool_count, "chat.toolCallsUnit", "1 tool call", "tool calls", true)); }
+        if compaction_count > 0 { parts.push(plural_unit(locale, compaction_count, "chat.compactionsSuffix", "1 compaction", "compactions", false)); }
+        parts.join(" · ")
     };
 
     let trigger = h_flex().id(("process-group-trigger", msg_id)).w_full().h(px(26.)).gap_2().items_center().cursor_pointer()
@@ -513,7 +541,7 @@ fn render_process_group(
             muted_xs(process_label, cx).into_any_element()
         });
 
-    let mut container = v_flex().w_full().gap_2().child(trigger);
+    let container = v_flex().w_full().gap_2().child(trigger);
     if !process_open { return container.into_any_element(); }
 
     let fallback_steps: Vec<ProcessStep>;
@@ -541,27 +569,23 @@ fn render_process_group(
                     else if has_more { format!("{first_line}…") }
                     else { first_line.to_string() };
 
-                let header = h_flex().id(("think-step", msg_id * 1000 + step_idx as u64)).w_full().items_center().justify_between()
-                    .gap_2().px_2p5().py_1p5().cursor_pointer().hover(|s| s.bg(cx.theme().secondary))
-                    .on_click(cx.listener(move |panel, _, _, cx| { panel.toggle_thinking_step(msg_id, step_idx, thinking_expanded_default, cx); cx.notify(); }))
-                    .child(h_flex().flex_1().min_w_0().items_center().gap_2()
+                let header = accordion_header(
+                    ("think-step", msg_id * 1000 + step_idx as u64), 10.0, 6.0, cx.theme().secondary,
+                    h_flex().flex_1().min_w_0().items_center().gap_2()
                         .child(icon_box_16(Icon::new(IconName::Bot).xsmall().into_any_element()))
                         .child(if step_open {
                             div().text_xs().font_semibold().line_height(px(16.)).text_color(cx.theme().foreground).child(tr(locale, "chat.thinkingLabel")).into_any_element()
                         } else {
                             div().flex_1().min_w_0().truncate().text_xs().line_height(px(16.)).text_color(cx.theme().muted_foreground).child(SharedString::from(preview)).into_any_element()
-                        }))
-                    .child(chevron_icon(step_open, false).text_color(cx.theme().muted_foreground));
+                        }),
+                    chevron_icon(step_open, false).text_color(cx.theme().muted_foreground),
+                ).on_click(cx.listener(move |panel, _, _, cx| { panel.toggle_thinking_step(msg_id, step_idx, thinking_expanded_default, cx); cx.notify(); }));
 
                 let mut card = card_shell(cx.theme().border, cx.theme().background).child(header);
                 if step_open {
                     let tv = ensure_cached_markdown(&mut row_cache.thinking_states, step_idx, think_text.as_ref(), Some((msg_id, app_state)), cx);
-                    let sub_font = (font_px - 1.0).max(11.0);
-                    card = card.child(
-                        div().w_full().min_w_0().px_3().py_2().border_t_1().border_color(cx.theme().border)
-                            .font_family(cx.theme().font_family.clone()).text_size(px(sub_font)).line_height(rems(1.5))
-                            .text_color(cx.theme().muted_foreground).child(styled_markdown_view(&tv, think_text.as_ref(), sub_font, 0.5, cx)),
-                    );
+                    card = card.child(div().w_full().min_w_0().px_3().py_2().border_t_1().border_color(cx.theme().border)
+                        .child(sub_markdown_box(&tv, think_text.as_ref(), font_px, 0.5, cx)));
                 }
                 card.into_any_element()
             }
@@ -573,8 +597,7 @@ fn render_process_group(
         };
         steps_stack = steps_stack.child(if is_pre { div().w_full().opacity(0.75).child(el).into_any_element() } else { el });
     }
-    container = container.child(steps_stack);
-    container.into_any_element()
+    container.child(steps_stack).into_any_element()
 }
 
 fn render_assistant_markdown(msg: &ChatMessage, row_cache: &CachedRowEntities, font_px: f32, locale: AppLocale, app_state: &Entity<AppState>, cx: &App) -> AnyElement {
@@ -648,25 +671,22 @@ fn render_assistant_markdown(msg: &ChatMessage, row_cache: &CachedRowEntities, f
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_turn_error_or_truncation(
     msg: &ChatMessage,
     row_cache: &CachedRowEntities,
     has_answer_text: bool,
-    is_turn_live: bool,
-    is_last_turn: bool,
-    locale: AppLocale,
+    env: &RowEnv,
     app_state: &Entity<AppState>,
     cx: &mut Context<crate::chat::ChatPanel>,
 ) -> Option<AnyElement> {
-    let err_text = msg.error_message.clone().or_else(|| (msg.stop_reason.as_deref() == Some("error")).then(|| SharedString::from("Model request failed")));
-    if let Some(err) = err_text {
+    let (is_turn_live, is_last_turn, locale, is_compacting, is_running) =
+        (env.is_turn_live, env.is_last_turn, env.locale, env.is_compacting, env.is_agent_running);
+    if let Some(err) = msg.error_message.clone().or_else(|| (msg.stop_reason.as_deref() == Some("error")).then(|| SharedString::from("Model request failed"))) {
         let (code_opt, clean_summary) = parse_error_summary(err.as_ref());
-        let (err_copy, msg_id) = (clean_summary.clone(), msg.id);
+        let msg_id = msg.id;
         let is_ctx_limit = is_context_limit_error(err.as_ref()) || is_context_limit_error(&clean_summary);
         let default_err_open = is_ctx_limit && is_last_turn;
         let is_err_open = row_cache.error_expanded.unwrap_or(default_err_open);
-        let (is_compacting, is_running) = { let s = app_state.read(cx); (s.is_compacting, s.is_agent_running) };
         let has_partial = has_answer_text || !msg.tool_calls.is_empty() || !msg.process_steps.is_empty();
         let can_retry = !is_turn_live && !is_running && !is_ctx_limit && !has_partial && is_last_turn;
         let app_retry = app_state.clone();
@@ -674,52 +694,50 @@ fn render_turn_error_or_truncation(
             else if let Some(code) = &code_opt { format!("{} {code}", tr(locale, "chat.errorPrefix")) }
             else { tr(locale, "chat.errorPrefix").to_string() };
 
-        let card = card_shell(cx.theme().danger.opacity(0.45), cx.theme().danger.opacity(0.1))
-            .child(
-                h_flex().id(("err-toggle-hdr", msg_id)).w_full().px_3().py_2().gap_2().items_center().justify_between().cursor_pointer()
-                    .on_click(cx.listener(move |panel, _, _, cx| { panel.toggle_error_expanded(msg_id, default_err_open, cx); cx.notify(); }))
-                    .child(h_flex().flex_1().min_w_0().gap_2().items_center()
-                        .child(Icon::new(IconName::TriangleAlert).small().text_color(cx.theme().danger))
-                        .child(div().text_xs().font_semibold().text_color(cx.theme().danger).child(SharedString::from(header_title)))
-                        .child(div().flex_1().min_w_0().text_xs().truncate().text_color(cx.theme().danger.opacity(0.8))
-                            .child(if is_ctx_limit { SharedString::from(clean_summary.clone()) } else { SharedString::from(tr(locale, "chat.errorDetailsToggle")) })))
-                    .child(h_flex().flex_shrink_0().items_center().gap_1p5()
-                        .children(can_retry.then(|| {
-                            Button::new(("err-retry-btn", msg_id)).outline().xsmall().h(px(24.)).icon(Icon::new(PlayIcon))
-                                .label(tr(locale, "chat.retryFailedTurn"))
-                                .on_click(move |_, _, cx| { cx.stop_propagation(); app_retry.update(cx, |s, cx| s.retry_failed_turn(msg_id, cx)); })
-                        }))
-                        .children(is_ctx_limit.then(|| compact_action_button(("err-compact-btn", msg_id), is_compacting, app_state, locale)))
-                        .child(Button::new(("copy-err", msg.id)).ghost().xsmall().h(px(24.)).icon(IconName::Copy).label(tr(locale, "chat.copy"))
-                            .on_click(move |_, window, cx| { cx.stop_propagation(); copy_with_toast(err_copy.clone(), locale, window, cx); }))
-                        .child(chevron_icon(is_err_open, false).text_color(cx.theme().danger))),
-            )
-            .children(is_err_open.then(|| {
-                v_flex().w_full().px_3().py_2().gap_1().border_t_1().border_color(cx.theme().danger.opacity(0.25))
-                    .text_xs().line_height(rems(1.5)).text_color(cx.theme().danger)
-                    .children(is_ctx_limit.then(|| div().font_medium().text_color(cx.theme().foreground).child(tr(locale, "chat.contextLimitHint"))))
-                    .child(SharedString::from(clean_summary))
-            }));
-        return Some(card.into_any_element());
-    }
-
-    if msg.stop_reason.as_deref() == Some("length") {
-        let (is_unanswered, is_compacting) = (!has_answer_text, app_state.read(cx).is_compacting);
-        let notice = tr(locale, if is_unanswered { "chat.truncatedWithoutAnswer" } else { "chat.truncatedByOutputLimit" });
         return Some(
-            v_flex().w_full().p_2p5().gap_2().rounded_md().border_1().border_color(cx.theme().warning.opacity(0.45))
-                .bg(cx.theme().warning.opacity(0.1)).text_xs().text_color(cx.theme().warning)
-                .child(h_flex().w_full().items_center().justify_between().gap_2()
-                    .child(h_flex().flex_1().min_w_0().gap_2().items_center().child(Icon::new(IconName::TriangleAlert).xsmall()).child(div().flex_1().min_w_0().child(notice)))
-                    .children(is_unanswered.then(|| compact_action_button(("trunc-compact-btn", msg.id), is_compacting, app_state, locale))))
+            card_shell(cx.theme().danger.opacity(0.45), cx.theme().danger.opacity(0.1))
+                .child(
+                    h_flex().id(("err-toggle-hdr", msg_id)).w_full().px_3().py_2().gap_2().items_center().justify_between().cursor_pointer()
+                        .on_click(cx.listener(move |panel, _, _, cx| { panel.toggle_error_expanded(msg_id, default_err_open, cx); cx.notify(); }))
+                        .child(h_flex().flex_1().min_w_0().gap_2().items_center()
+                            .child(Icon::new(IconName::TriangleAlert).small().text_color(cx.theme().danger))
+                            .child(div().text_xs().font_semibold().text_color(cx.theme().danger).child(SharedString::from(header_title)))
+                            .child(div().flex_1().min_w_0().text_xs().truncate().text_color(cx.theme().danger.opacity(0.8))
+                                .child(if is_ctx_limit { SharedString::from(clean_summary.clone()) } else { SharedString::from(tr(locale, "chat.errorDetailsToggle")) })))
+                        .child(h_flex().flex_shrink_0().items_center().gap_1p5()
+                            .children(can_retry.then(|| {
+                                Button::new(("err-retry-btn", msg_id)).outline().xsmall().h(px(24.)).icon(Icon::new(PlayIcon))
+                                    .label(tr(locale, "chat.retryFailedTurn"))
+                                    .on_click(move |_, _, cx| { cx.stop_propagation(); app_retry.update(cx, |s, cx| s.retry_failed_turn(msg_id, cx)); })
+                            }))
+                            .children(is_ctx_limit.then(|| compact_action_button(("err-compact-btn", msg_id), is_compacting, app_state, locale)))
+                            .child(copy_button(("copy-err", msg.id), clean_summary.clone(), true, true, locale))
+                            .child(chevron_icon(is_err_open, false).text_color(cx.theme().danger))),
+                )
+                .children(is_err_open.then(|| {
+                    v_flex().w_full().px_3().py_2().gap_1().border_t_1().border_color(cx.theme().danger.opacity(0.25))
+                        .text_xs().line_height(rems(1.5)).text_color(cx.theme().danger)
+                        .children(is_ctx_limit.then(|| div().font_medium().text_color(cx.theme().foreground).child(tr(locale, "chat.contextLimitHint"))))
+                        .child(SharedString::from(clean_summary))
+                }))
                 .into_any_element(),
         );
     }
 
-    if !is_turn_live && !has_answer_text && msg.stop_reason.as_deref() == Some("aborted") {
-        return Some(muted_xs(tr(locale, "chat.stoppedNotice"), cx).into_any_element());
+    if msg.stop_reason.as_deref() == Some("length") {
+        let is_unanswered = !has_answer_text;
+        return Some(
+            v_flex().w_full().p_2p5().gap_2().rounded_md().border_1().border_color(cx.theme().warning.opacity(0.45))
+                .bg(cx.theme().warning.opacity(0.1)).text_xs().text_color(cx.theme().warning)
+                .child(h_flex().w_full().items_center().justify_between().gap_2()
+                    .child(h_flex().flex_1().min_w_0().gap_2().items_center().child(Icon::new(IconName::TriangleAlert).xsmall())
+                        .child(div().flex_1().min_w_0().child(tr(locale, if is_unanswered { "chat.truncatedWithoutAnswer" } else { "chat.truncatedByOutputLimit" }))))
+                    .children(is_unanswered.then(|| compact_action_button(("trunc-compact-btn", msg.id), is_compacting, app_state, locale))))
+                .into_any_element(),
+        );
     }
-    None
+    (!is_turn_live && !has_answer_text && msg.stop_reason.as_deref() == Some("aborted"))
+        .then(|| muted_xs(tr(locale, "chat.stoppedNotice"), cx).into_any_element())
 }
 
 fn render_artifact_card(msg_id: u64, idx: usize, art: crate::client::types::ArtifactRecord, active_cwd: &Path, locale: AppLocale, app_state: &Entity<AppState>, cx: &App) -> AnyElement {
@@ -767,16 +785,11 @@ fn render_modified_files_card(
     let mut header_left = h_flex().gap_2().items_center().child(Icon::new(IconName::FileText).xsmall()).child(
         div().text_xs().font_medium().child(if count == 1 { tr(locale, "chat.fileModifiedOne").to_string() } else { format!("{} {}", format_commas(count), tr(locale, "chat.filesModified")) }),
     );
-    if mf_open {
-        header_left = header_left
-            .child(div().text_xs().text_color(cx.theme().success).child(format!("+{}", format_commas(total_added))))
-            .child(div().text_xs().text_color(cx.theme().danger).child(format!("-{}", format_commas(total_removed))));
-    }
+    if mf_open { header_left = header_left.child(diff_stat_pair(total_added, total_removed, cx)); }
 
-    let mf_header = h_flex().id(("mod-files-hdr", msg_id)).w_full().px_3().py_2().justify_between().items_center()
-        .cursor_pointer().hover(|s| s.bg(cx.theme().background.opacity(0.45)))
-        .on_click(cx.listener(move |panel, _, _, cx| { panel.toggle_modified_files(msg_id, is_last_turn, cx); cx.notify(); }))
-        .child(header_left).child(chevron_icon(mf_open, true));
+    let mf_header = accordion_header(
+        ("mod-files-hdr", msg_id), 12.0, 8.0, cx.theme().background.opacity(0.45), header_left, chevron_icon(mf_open, true),
+    ).on_click(cx.listener(move |panel, _, _, cx| { panel.toggle_modified_files(msg_id, is_last_turn, cx); cx.notify(); }));
 
     let mut card = card_shell(cx.theme().border, cx.theme().secondary).child(mf_header);
     if let Some(modified_files) = modified_files_opt {
@@ -792,9 +805,7 @@ fn render_modified_files_card(
                         .on_click(move |_, _, cx| { let (p, dp) = (p_open.clone(), patch_open.clone()); app_open.update(cx, |s, cx| s.open_file_with_diff(p, dp, cx)); })
                         .child(Icon::new(IconName::File).xsmall())
                         .child(div().flex_1().min_w_0().text_xs().truncate().child(SharedString::from(mf.path))))
-                    .child(h_flex().gap_2().items_center()
-                        .child(div().text_xs().text_color(cx.theme().success).child(format!("+{}", format_commas(mf.added))))
-                        .child(div().text_xs().text_color(cx.theme().danger).child(format!("-{}", format_commas(mf.removed))))
+                    .child(h_flex().gap_2().items_center().child(diff_stat_pair(mf.added, mf.removed, cx))
                         .child(Button::new(("mod-file-menu", fkey)).ghost().xsmall().icon(IconName::Ellipsis).tooltip(tr(locale, "chat.fileActions"))
                             .dropdown_menu(move |menu, _, _| {
                                 let (app_v, p_v, p_l, p_cp, dp_m) = (app_menu.clone(), p_reveal.clone(), p_reveal.clone(), copy_path.clone(), patch_menu.clone());
@@ -810,41 +821,32 @@ fn render_modified_files_card(
     card.into_any_element()
 }
 
-fn render_assistant_footer(msg: &ChatMessage, has_answer_text: bool, can_continue_interrupted: bool, locale: AppLocale, app_state: &Entity<AppState>, cx: &App) -> AnyElement {
+fn render_assistant_footer(msg: &ChatMessage, has_answer_text: bool, can_continue_interrupted: bool, env: &RowEnv, app_state: &Entity<AppState>, cx: &App) -> AnyElement {
+    let locale = env.locale;
     let mut left = h_flex().items_center().gap_2p5();
     if has_answer_text {
-        let (copy_md, note_md, app_note) = (msg.content.clone(), msg.content.clone(), app_state.clone());
-        left = left
-            .child(Button::new(("copy-assistant", msg.id)).ghost().small().h(px(28.)).icon(IconName::Copy).label(tr(locale, "chat.copy"))
-                .on_click(move |_, window, cx| copy_with_toast(copy_md.clone(), locale, window, cx)))
+        let (note_md, app_note) = (msg.content.clone(), app_state.clone());
+        left = left.child(copy_button(("copy-assistant", msg.id), msg.content.clone(), false, true, locale))
             .child(Button::new(("take-note-assistant", msg.id)).ghost().small().h(px(28.)).icon(IconName::FileText).label(tr(locale, "chat.takeNote"))
                 .tooltip(tr(locale, "chat.takeNoteTooltip"))
                 .on_click(move |_, _, cx| app_note.update(cx, |s, cx| s.take_note_from_message(note_md.clone(), cx))));
     }
 
-    let (app_fork, entry_id_fork, forking_id) = (app_state.clone(), msg.entry_id.clone(), app_state.read(cx).forking_entry_id.clone());
-    let is_forking = match (&forking_id, &entry_id_fork) {
-        (Some(fid), Some(eid)) => fid == eid.as_ref(),
-        (Some(fid), None) => fid == "__session__",
-        _ => false,
-    };
+    let (app_fork, entry_id_fork, forking_id) = (app_state.clone(), msg.entry_id.clone(), env.forking_entry_id.as_deref());
+    let is_forking = matches!((forking_id, &entry_id_fork), (Some(fid), Some(eid)) if fid == eid.as_ref()) || matches!((forking_id, &entry_id_fork), (Some("__session__"), None));
     left = left.child(
         Button::new(("fork-assistant", msg.id)).ghost().small().h(px(28.)).icon(IconName::Redo2).label(tr(locale, "chat.fork"))
             .loading(is_forking).disabled(forking_id.is_some()).tooltip(tr(locale, "chat.forkFromHereTooltip"))
             .on_click(move |_, _, cx| {
                 let eid = entry_id_fork.clone();
-                app_fork.update(cx, |s, cx| {
-                    if let Some(sid) = s.active_session_id.clone() {
-                        if let Some(target_eid) = eid { s.fork_session_from_entry(sid, target_eid.to_string(), cx); }
-                        else { s.fork_session_by_id(sid, cx); }
-                    }
+                app_fork.update(cx, |s, cx| if let Some(sid) = s.active_session_id.clone() {
+                    if let Some(target_eid) = eid { s.fork_session_from_entry(sid, target_eid.to_string(), cx); } else { s.fork_session_by_id(sid, cx); }
                 });
             }),
     );
 
     if let Some(ref u) = msg.turn_usage {
-        let u_clone = u.clone();
-        let model_name = msg.model_label.clone().unwrap_or_else(|| SharedString::from(tr(locale, "chat.assistantLabel")));
+        let (u_clone, model_name) = (u.clone(), msg.model_label.clone().unwrap_or_else(|| SharedString::from(tr(locale, "chat.assistantLabel"))));
         left = left.child(
             Button::new(("turn-usage-btn", msg.id)).ghost().small().h(px(28.)).icon(Icon::new(DatabaseIcon))
                 .label(format_tokens_km(u.total_tokens)).tooltip(tr(locale, "chat.turnUsageTitle"))
@@ -869,71 +871,53 @@ fn render_assistant_footer(msg: &ChatMessage, has_answer_text: bool, can_continu
     if let Some(tok) = &msg.token_summary { left = left.child(muted_xs(tok.clone(), cx)); }
     if can_continue_interrupted {
         let (app_cont, cont_id) = (app_state.clone(), msg.id);
-        left = left.child(
-            Button::new(("continue-interrupted-btn", msg.id)).ghost().small().h(px(28.)).icon(Icon::new(PlayIcon))
-                .tooltip(tr(locale, "chat.continueFromError"))
-                .on_click(move |_, _, cx| app_cont.update(cx, |s, cx| s.continue_interrupted_turn(cont_id, cx))),
-        );
+        left = left.child(Button::new(("continue-interrupted-btn", msg.id)).ghost().small().h(px(28.)).icon(Icon::new(PlayIcon))
+            .tooltip(tr(locale, "chat.continueFromError")).on_click(move |_, _, cx| app_cont.update(cx, |s, cx| s.continue_interrupted_turn(cont_id, cx))));
     }
 
-    h_flex().w_full().pt_2().mt_1().border_t_1().border_color(cx.theme().border).justify_between().items_center()
-        .child(left).when_some_time(&msg.timestamp, cx).into_any_element()
+    let mut row = h_flex().w_full().pt_2().mt_1().border_t_1().border_color(cx.theme().border).justify_between().items_center().child(left);
+    if !msg.timestamp.is_empty() && msg.timestamp.as_ref() != "streaming" { row = row.child(muted_xs(msg.timestamp.clone(), cx)); }
+    row.into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_assistant_row(
     msg: &ChatMessage,
     row_cache: &mut CachedRowEntities,
-    font_px: f32,
-    is_turn_live: bool,
-    is_last_turn: bool,
-    locale: AppLocale,
+    env: &RowEnv,
     app_state: &Entity<AppState>,
     window: &mut Window,
     cx: &mut Context<crate::chat::ChatPanel>,
 ) -> AnyElement {
-    let mut stack = v_flex().gap_3().w_full().min_w_0();
+    let (font_px, is_turn_live, is_last_turn, locale) = (env.font_px, env.is_turn_live, env.is_last_turn, env.locale);
     let has_answer_text = !row_cache.last_text_snapshot.trim().is_empty();
-    let (active_cwd, thinking_expanded_default, is_agent_running) = {
-        let s = app_state.read(cx);
-        (s.active_cwd.clone(), s.thinking_expanded_default, s.is_agent_running)
-    };
-
     let header_label = msg.model_label.clone().unwrap_or_else(|| SharedString::from(tr(locale, "chat.assistantLabel")));
-    stack = stack.child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child(header_label));
+    let mut stack = v_flex().gap_3().w_full().min_w_0()
+        .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child(header_label));
 
     if !msg.process_steps.is_empty() || !msg.thinking.is_empty() || !msg.tool_calls.is_empty() || is_turn_live {
-        stack = stack.child(render_process_group(msg, row_cache, font_px, is_turn_live, thinking_expanded_default, locale, app_state, window, cx));
+        stack = stack.child(render_process_group(msg, row_cache, env, app_state, window, cx));
     }
-    if has_answer_text {
-        stack = stack.child(render_assistant_markdown(msg, row_cache, font_px, locale, app_state, cx));
-    }
+    if has_answer_text { stack = stack.child(render_assistant_markdown(msg, row_cache, font_px, locale, app_state, cx)); }
     if !msg.attachments.is_empty() || msg.content.contains("![") {
-        let mut gallery_paths: Vec<PathBuf> = msg.attachments.iter().filter(|a| a.is_image()).filter_map(|a| a.local_path.clone()).collect();
-        for p in extract_markdown_local_images(&msg.content) { if !gallery_paths.contains(&p) { gallery_paths.push(p); } }
+        let gallery_paths = collect_row_images(msg, true);
         if !gallery_paths.is_empty() { stack = stack.child(render_image_gallery(msg.id, &gallery_paths, 320.0, app_state, cx)); }
     }
-    if let Some(alert) = render_turn_error_or_truncation(msg, row_cache, has_answer_text, is_turn_live, is_last_turn, locale, app_state, cx) {
-        stack = stack.child(alert);
-    }
+    if let Some(alert) = render_turn_error_or_truncation(msg, row_cache, has_answer_text, env, app_state, cx) { stack = stack.child(alert); }
     if msg.content.contains(":::artifact") {
         for (idx, art) in extract_artifacts_from_markdown(&msg.content, None).into_iter().enumerate() {
-            stack = stack.child(render_artifact_card(msg.id, idx, art, &active_cwd, locale, app_state, cx));
+            stack = stack.child(render_artifact_card(msg.id, idx, art, &env.active_cwd, locale, app_state, cx));
         }
     }
     let mf_count = if !is_turn_live { count_modified_file_paths(&msg.tool_calls) } else { 0 };
-    if mf_count > 0 {
-        stack = stack.child(render_modified_files_card(msg, mf_count, row_cache, is_last_turn, &active_cwd, locale, app_state, cx));
-    }
+    if mf_count > 0 { stack = stack.child(render_modified_files_card(msg, mf_count, row_cache, is_last_turn, &env.active_cwd, locale, app_state, cx)); }
 
     let has_partial = has_answer_text || !msg.tool_calls.is_empty() || !msg.process_steps.is_empty();
     let ended_abnormally = msg.error_message.is_some()
         || matches!(msg.stop_reason.as_deref().unwrap_or(""), "error" | "aborted" | "length" | "toolUse")
-        || msg.tool_calls.iter().any(|tc| tc.is_running)
-        || !has_answer_text;
-    let can_continue = !is_turn_live && !is_agent_running && has_partial && is_last_turn && ended_abnormally;
+        || msg.tool_calls.iter().any(|tc| tc.is_running) || !has_answer_text;
+    let can_continue = !is_turn_live && !env.is_agent_running && has_partial && is_last_turn && ended_abnormally;
     if !is_turn_live && (has_answer_text || can_continue) {
-        stack = stack.child(render_assistant_footer(msg, has_answer_text, can_continue, locale, app_state, cx));
+        stack = stack.child(render_assistant_footer(msg, has_answer_text, can_continue, env, app_state, cx));
     }
     stack.into_any_element()
 }
@@ -1007,15 +991,11 @@ fn render_tool_call_card(
     let mut full_bleed_diff: Option<AnyElement> = None;
 
     if let Some(ref cmd) = bash_cmd {
-        let cmd_copy = cmd.to_string();
         body = body.child(
             h_flex().p_2().rounded_sm().bg(cx.theme().background).justify_between().items_start().gap_2()
                 .child(div().id(("bash-cmd-text", step_key)).flex_1().min_w_0().max_h(px(160.)).overflow_y_scroll()
                     .font_family(cx.theme().mono_font_family.clone()).text_xs().child(SharedString::from(format!("$ {cmd}"))))
-                .child(div().flex_shrink_0().child(
-                    Button::new(("copy-bash-body", step_key)).outline().xsmall().icon(IconName::Copy).label(tr(locale, "chat.copy"))
-                        .on_click(move |_, window, cx| copy_with_toast(cmd_copy.clone(), locale, window, cx)),
-                )),
+                .child(div().flex_shrink_0().child(copy_button(("copy-bash-body", step_key), cmd.to_string(), true, true, locale))),
         );
     } else {
         for (k, v) in &tc.arguments {
@@ -1044,7 +1024,7 @@ fn render_tool_call_card(
                         let next = if s.mode() == DiffMode::Unified { DiffMode::Split } else { DiffMode::Unified };
                         s.set_mode(next, cx);
                     });
-                    panel.scroller.update(cx, |sc, cx| sc.remeasure(cx));
+                    panel.remeasure_row_by_msg_id(msg_id, cx);
                     cx.notify();
                 })),
         ));
@@ -1061,8 +1041,7 @@ fn render_tool_call_card(
         body = body.child(v_flex().w_full().gap_1p5()
             .child(h_flex().w_full().justify_between().items_center()
                 .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child(tr(locale, "subagents.output")))
-                .child(Button::new(("copy-subagent-out", step_key)).ghost().xsmall().icon(IconName::Copy).label(tr(locale, "chat.copy"))
-                    .on_click(move |_, window, cx| copy_with_toast(output_text.clone(), locale, window, cx))))
+                .child(copy_button(("copy-subagent-out", step_key), output_text, true, true, locale)))
             .child(div().id(("subagent-out-scroll", step_key)).w_full().max_h(px(360.)).overflow_y_scroll().p_2p5()
                 .rounded_sm().bg(cx.theme().background).border_1().border_color(cx.theme().border)
                 .child(TextView::new(&md_state).style(TextViewStyle::default().paragraph_gap(rems(0.45))))));
@@ -1102,7 +1081,7 @@ fn render_tool_call_card(
 // ── File / Diff / Error / Markdown Utilities ─────────────────────────────────
 
 fn count_modified_file_paths(tool_calls: &[ToolCallItem]) -> usize {
-    let mut seen: HashSet<&str> = HashSet::new();
+    let mut seen = HashSet::new();
     for tc in tool_calls {
         if !tc.is_error && matches!(tc.name.as_ref(), "edit" | "write" | "apply_patch") {
             if let Some(v) = tool_arg(tc, &["path", "file_path"]) { seen.insert(v.as_ref()); }
@@ -1137,10 +1116,7 @@ fn collect_modified_files(tool_calls: &[ToolCallItem]) -> Vec<ModifiedFileSummar
             entry.0 += added;
             entry.1 += removed;
             if let Some(cp) = call_patch {
-                match &mut entry.2 {
-                    Some(ex) => { ex.push('\n'); ex.push_str(&cp); }
-                    slot => *slot = Some(cp),
-                }
+                match &mut entry.2 { Some(ex) => { ex.push('\n'); ex.push_str(&cp); } slot => *slot = Some(cp) }
             }
         } else {
             order.push(path.clone());
@@ -1220,21 +1196,13 @@ pub fn is_context_limit_error(err: &str) -> bool {
     (l.contains("context") && ["length", "window", "limit", "exceed", "full", "overflow"].iter().any(|k| l.contains(k)))
         || (l.contains("token") && ["limit", "exceed", "maximum", "too many", "too long"].iter().any(|k| l.contains(k)))
         || ["prompt is too long", "prompt_error", "context_length_exceeded", "max_tokens"].iter().any(|k| l.contains(k))
-        || (l.contains("达到") && l.contains("上限"))
-        || (l.contains("超出") && l.contains("限制"))
+        || (l.contains("达到") && l.contains("上限")) || (l.contains("超出") && l.contains("限制"))
 }
 
 fn usage_row(label: &'static str, value: SharedString, cx: &App) -> impl IntoElement {
     h_flex().w_full().justify_between().gap_3()
         .child(div().text_color(cx.theme().muted_foreground).child(label))
         .child(div().font_medium().text_color(cx.theme().foreground).child(value))
-}
-
-trait EntryExt { fn when_some_time(self, timestamp: &SharedString, cx: &App) -> Self; }
-impl<T: ParentElement> EntryExt for T {
-    fn when_some_time(self, timestamp: &SharedString, cx: &App) -> Self {
-        if timestamp.is_empty() || timestamp.as_ref() == "streaming" { self } else { self.child(muted_xs(timestamp.clone(), cx)) }
-    }
 }
 
 // ── Subagent Notice Card ─────────────────────────────────────────────────────
@@ -1248,11 +1216,10 @@ fn parse_subagent_notice(raw: &str) -> Option<ParsedSubagentNotice> {
     let inner = raw[after_open..end].trim();
     if inner.is_empty() { return None; }
     let mut lines = inner.lines();
-    let title = lines.by_ref().map(str::trim).find(|t| !t.is_empty()).map(|t| t.replace("**", "")).unwrap_or_default();
+    let title = lines.by_ref().map(str::trim).find(|t| !t.is_empty()).map(|t| t.replace("**", ""))?;
     let lower = title.to_lowercase();
-    let is_failed = lower.contains("failed") || lower.contains("error");
     let body_markdown = lines.filter(|l| !l.trim().starts_with("Parent action:")).collect::<Vec<_>>().join("\n").trim().to_string();
-    Some(ParsedSubagentNotice { title, is_failed, body_markdown })
+    Some(ParsedSubagentNotice { title, is_failed: lower.contains("failed") || lower.contains("error"), body_markdown })
 }
 
 fn render_subagent_notice_card(msg: &ChatMessage, parsed: ParsedSubagentNotice, row_cache: &mut CachedRowEntities, locale: AppLocale, cx: &mut Context<crate::chat::ChatPanel>) -> AnyElement {
@@ -1263,22 +1230,19 @@ fn render_subagent_notice_card(msg: &ChatMessage, parsed: ParsedSubagentNotice, 
     let mut meta_row = h_flex().flex_shrink_0().items_center().gap_1p5();
     if !msg.timestamp.is_empty() { meta_row = meta_row.child(muted_xs(msg.timestamp.clone(), cx)); }
     meta_row = meta_row
-        .child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
-            Button::new(("copy-subagent-notice", msg_id)).ghost().xsmall().icon(IconName::Copy).tooltip(tr(locale, "chat.copy"))
-                .on_click(move |_, window, cx| { cx.stop_propagation(); copy_with_toast(copy_body.clone(), locale, window, cx); }),
-        ))
+        .child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(copy_button(("copy-subagent-notice", msg_id), copy_body, true, false, locale)))
         .child(chevron_icon(expanded, true));
 
-    let header = h_flex().id(("subagent-notice-hdr", msg_id)).w_full().items_center().justify_between()
-        .px_3().py_2().gap_2().cursor_pointer().hover(|s| s.bg(cx.theme().background.opacity(0.45)))
-        .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_subagent_notice_expanded(msg_id, cx)))
-        .child(h_flex().flex_1().min_w_0().items_center().gap_2()
+    let header = accordion_header(
+        ("subagent-notice-hdr", msg_id), 12.0, 8.0, cx.theme().background.opacity(0.45),
+        h_flex().flex_1().min_w_0().items_center().gap_2()
             .child(Icon::new(if parsed.is_failed { IconName::CircleX } else { IconName::CircleCheck }).xsmall()
                 .text_color(if parsed.is_failed { cx.theme().danger } else { cx.theme().accent }))
             .child(Tag::secondary().small().child(tr(locale, "subagents.noticeTitle")))
             .child(div().flex_1().min_w_0().text_xs().font_semibold()
-                .text_color(if parsed.is_failed { cx.theme().danger } else { cx.theme().foreground }).truncate().child(SharedString::from(parsed.title))))
-        .child(meta_row);
+                .text_color(if parsed.is_failed { cx.theme().danger } else { cx.theme().foreground }).truncate().child(SharedString::from(parsed.title))),
+        meta_row,
+    ).on_click(cx.listener(move |panel, _, _, cx| panel.toggle_subagent_notice_expanded(msg_id, cx)));
 
     let mut card = card_shell(if parsed.is_failed { cx.theme().danger.opacity(0.5) } else { cx.theme().border }, cx.theme().secondary)
         .id(("subagent-notice-card", msg_id)).child(header);
@@ -1380,7 +1344,7 @@ fn linkify_file_paths(md: &str) -> String {
                 if let Some(ct) = line[i + 1..].find('`') {
                     let inner = &line[i + 1..i + 1 + ct];
                     if is_linkable_abs_file_path(inner) {
-                        out.push_str("[`"); out.push_str(inner); out.push_str("`]("); out.push_str(&path_to_file_uri(inner)); out.push(')');
+                        out.push_str(&format!("[`{inner}`]({})", path_to_file_uri(inner)));
                     } else {
                         out.push_str(&line[i..i + 2 + ct]);
                     }
@@ -1394,7 +1358,7 @@ fn linkify_file_paths(md: &str) -> String {
                 let end = rest.find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '`' | '，' | '。' | ',' | ';')).unwrap_or(rest.len());
                 let cand = rest[..end].trim_end_matches('.');
                 if is_linkable_abs_file_path(cand) {
-                    out.push('['); out.push_str(cand); out.push_str("]("); out.push_str(&path_to_file_uri(cand)); out.push(')');
+                    out.push_str(&format!("[{cand}]({})", path_to_file_uri(cand)));
                     i += cand.len();
                     continue;
                 }
@@ -1411,7 +1375,7 @@ fn is_line_spec(s: &str) -> bool {
 }
 
 fn strip_file_line_suffix(path: &str) -> &str {
-    let clean = path.split('#').next().unwrap_or(path).split('?').next().unwrap_or(path);
+    let clean = path.split(['#', '?']).next().unwrap_or(path);
     let after_sep = clean.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
     if let Some(colon_rel) = clean[after_sep..].find(':') {
         if is_line_spec(&clean[after_sep + colon_rel + 1..]) { return &clean[..after_sep + colon_rel]; }
@@ -1462,25 +1426,24 @@ fn repeated_scheduled_prompt_occurrence(msg: &ChatMessage, messages: &[ChatMessa
     if normalized.is_empty() { return None; }
     let is_scheduled = scheduled_tasks.iter().any(|t| t.prompt.trim() == normalized) || normalized.starts_with("[Scheduled") || normalized.starts_with("/schedule");
     if !is_scheduled { return None; }
-    let mut count = 0usize;
-    for m in messages {
-        if m.role == MessageRole::User && m.attachments.is_empty() && m.content.trim() == normalized { count += 1; }
-        if m.id == msg.id { break; }
-    }
+    let count = messages.iter().take_while(|m| m.id != msg.id).filter(|m| m.role == MessageRole::User && m.attachments.is_empty() && m.content.trim() == normalized).count() + 1;
     (count >= 2).then_some(count)
 }
 
-fn render_repeated_scheduled_divider(msg: &ChatMessage, repeat_n: usize, locale: AppLocale, cx: &mut Context<crate::chat::ChatPanel>) -> AnyElement {
-    let msg_id = msg.id;
-    let first_line = msg.content.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    let preview = truncate_chars(first_line, 48).unwrap_or_else(|| first_line.to_string());
+fn scheduled_run_badge(repeat_n: usize, locale: AppLocale, fg: Hsla, cx: &App) -> Div {
+    h_flex().items_center().gap_1p5()
+        .child(Icon::new(IconName::Calendar).xsmall().text_color(cx.theme().muted_foreground))
+        .child(div().text_xs().font_semibold().text_color(fg).child(format!("{} #{repeat_n}", tr(locale, "chat.scheduledRunDivider"))))
+}
 
+fn render_repeated_scheduled_divider(msg: &ChatMessage, repeat_n: usize, locale: AppLocale, cx: &mut Context<crate::chat::ChatPanel>) -> AnyElement {
+    let (msg_id, first_line) = (msg.id, msg.content.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""));
+    let preview = truncate_chars(first_line, 48).unwrap_or_else(|| first_line.to_string());
     let mut pill = h_flex().id(("scheduled-repeat-pill", msg_id)).items_center().gap_2().px_3().py_1().rounded_lg()
         .border_1().border_color(cx.theme().border.opacity(0.8)).bg(cx.theme().secondary.opacity(0.55))
         .hover(|s| s.bg(cx.theme().secondary.opacity(0.85))).cursor_pointer()
         .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_user_expanded(msg_id, cx)))
-        .child(Icon::new(IconName::Calendar).xsmall().text_color(cx.theme().muted_foreground))
-        .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child(format!("{} #{repeat_n}", tr(locale, "chat.scheduledRunDivider"))));
+        .child(scheduled_run_badge(repeat_n, locale, cx.theme().foreground, cx));
     if !msg.timestamp.is_empty() { pill = pill.child(muted_xs(msg.timestamp.clone(), cx)); }
     if !preview.is_empty() { pill = pill.child(div().max_w(px(220.)).text_xs().text_color(cx.theme().muted_foreground).truncate().child(preview)); }
     pill = pill.child(Icon::new(IconName::ChevronDown).xsmall().text_color(cx.theme().muted_foreground));
@@ -1492,9 +1455,7 @@ fn render_repeated_scheduled_divider(msg: &ChatMessage, repeat_n: usize, locale:
 
 fn render_repeated_scheduled_expanded_header(msg_id: u64, repeat_n: usize, locale: AppLocale, cx: &mut Context<crate::chat::ChatPanel>) -> AnyElement {
     h_flex().items_center().justify_between().gap_2().px_2().py_1().rounded_md().bg(cx.theme().secondary.opacity(0.45))
-        .child(h_flex().items_center().gap_1p5()
-            .child(Icon::new(IconName::Calendar).xsmall().text_color(cx.theme().muted_foreground))
-            .child(div().text_xs().font_semibold().text_color(cx.theme().muted_foreground).child(format!("{} #{repeat_n}", tr(locale, "chat.scheduledRunDivider")))))
+        .child(scheduled_run_badge(repeat_n, locale, cx.theme().muted_foreground, cx))
         .child(Button::new(("scheduled-repeat-collapse", msg_id)).ghost().xsmall().icon(IconName::ChevronUp).label(tr(locale, "chat.collapseUserMsg"))
             .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_user_expanded(msg_id, cx))))
         .into_any_element()
