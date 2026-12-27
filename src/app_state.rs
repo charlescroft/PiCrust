@@ -213,6 +213,7 @@ pub struct AppState {
     pub toast_message: Option<SharedString>,
     pub toast_kind: ToastKind,
     pub toast_seq: u64,
+    pub toast_expires_at: Option<std::time::Instant>,
     pub show_new_session_questionnaire: bool,
     pub last_sidecar_refresh: std::time::Instant,
     pub renaming_session_id: Option<String>,
@@ -235,10 +236,12 @@ pub struct AppState {
 
     pub models: Vec<ModelInfo>,
     pub selected_model: Option<ModelInfo>,
+    pub pending_preferred_model: Option<(String, String)>,
     pub enabled_models_overview: EnabledModelsOverview,
     pub configured_providers: Vec<ConfiguredProviderInfo>,
     pub configured_providers_raw: Value,
     pub expanded_configured_providers: HashSet<String>,
+    pub disabled_providers: HashSet<String>,
     pub discovering_provider_id: Option<String>,
     /// Last model-discovery failure, keyed by provider id (`None` = clear).
     pub discover_error: Option<(String, String)>,
@@ -248,6 +251,7 @@ pub struct AppState {
     pub oauth_providers: Vec<(String, String, bool)>,
     pub running_events_subscribed: bool,
     pub thinking_level: ThinkingLevel,
+    pub has_user_selected_thinking: bool,
     pub tool_preset: ToolPreset,
     pub auto_compaction: bool,
     pub auto_retry: bool,
@@ -531,6 +535,7 @@ impl AppState {
             toast_message: None,
             toast_kind: ToastKind::Info,
             toast_seq: 0,
+            toast_expires_at: None,
             show_new_session_questionnaire: false,
             last_sidecar_refresh: std::time::Instant::now(),
             renaming_session_id: None,
@@ -547,11 +552,13 @@ impl AppState {
             dialog_queue: Vec::new(),
             questionnaire_request_id: None,
             selected_model: models.first().cloned(),
+            pending_preferred_model: None,
             models,
             enabled_models_overview: EnabledModelsOverview::default(),
             configured_providers: Vec::new(),
             configured_providers_raw: json!({ "providers": {} }),
             expanded_configured_providers: HashSet::new(),
+            disabled_providers: chat_prefs.disabled_providers.iter().cloned().collect(),
             discovering_provider_id: None,
             discover_error: None,
             discover_error_seq: 0,
@@ -560,6 +567,7 @@ impl AppState {
             oauth_providers: Vec::new(),
             running_events_subscribed: false,
             thinking_level: ThinkingLevel::Medium,
+            has_user_selected_thinking: false,
             tool_preset: ToolPreset::Default,
             auto_compaction: true,
             auto_retry: true,
@@ -631,6 +639,17 @@ impl AppState {
             let _ = entity_boot.update(cx, |this, cx| {
                 if !this.initial_sidecar_sync_done {
                     this.initial_sidecar_sync_done = true;
+                    cx.notify();
+                }
+            });
+            smol::Timer::after(std::time::Duration::from_secs(3)).await;
+            let _ = entity_boot.update(cx, |this, cx| {
+                if !this.has_user_selected_model
+                    && this.selected_model.is_none()
+                    && this.pending_preferred_model.is_some()
+                {
+                    this.pending_preferred_model = None;
+                    this.ensure_selected_model_visible(cx);
                     cx.notify();
                 }
             });
@@ -800,25 +819,65 @@ impl AppState {
 
         self.enrich_thinking_levels_from_config();
 
-        if self.selected_model.is_none() && !self.models.is_empty() {
+        if self.selected_model.is_none() {
             let chat_prefs = crate::app_settings::load_app_settings().chat;
-            let find_model = |p: &str, id: &str| self.models.iter().find(|m| m.provider == p && m.id == id).cloned();
-            self.selected_model = chat_prefs
-                .last_selected_provider
-                .as_deref()
-                .zip(chat_prefs.last_selected_model_id.as_deref())
-                .and_then(|(lp, lm)| find_model(lp, lm))
-                .or_else(|| {
-                    global_settings
-                        .get("defaultProvider")
-                        .and_then(Value::as_str)
-                        .zip(global_settings.get("defaultModel").and_then(Value::as_str))
-                        .and_then(|(dp, dm)| find_model(dp, dm))
-                })
-                .or_else(|| self.models.iter().find(|m| m.enabled.unwrap_or(true)).or_else(|| self.models.first()).cloned());
-            if let Some(parsed) = global_settings.get("defaultThinkingLevel").and_then(Value::as_str).and_then(parse_thinking_level_str) {
-                self.thinking_level = parsed;
+            let mut candidates: Vec<(String, String)> = Vec::new();
+            let mut session_thinking: Option<ThinkingLevel> = None;
+            if let Some(sid) = self.active_session_id.as_deref() {
+                if let Some(pair) = chat_prefs.session_models.get(sid) {
+                    candidates.push(pair.clone());
+                }
             }
+            if let Some(pair) = chat_prefs.workspace_models.get(&cwd_str) {
+                candidates.push(pair.clone());
+            }
+            if let (Some(lp), Some(lm)) = (
+                chat_prefs.last_selected_provider.as_deref(),
+                chat_prefs.last_selected_model_id.as_deref(),
+            ) {
+                candidates.push((lp.to_string(), lm.to_string()));
+            }
+            if let Some(sid) = self.active_session_id.as_deref() {
+                if let Some(path_str) = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .and_then(|s| s.path.as_deref())
+                {
+                    let (pair, tl) = extract_model_and_thinking_from_jsonl(Path::new(path_str));
+                    if let Some(pair) = pair {
+                        candidates.push(pair);
+                    }
+                    session_thinking = tl;
+                }
+            }
+            if let (Some(dp), Some(dm)) = (
+                global_settings.get("defaultProvider").and_then(Value::as_str),
+                global_settings.get("defaultModel").and_then(Value::as_str),
+            ) {
+                candidates.push((dp.to_string(), dm.to_string()));
+            }
+            let _ = self.apply_preferred_model_or_defer(&candidates);
+            if self.selected_model.is_none() && self.pending_preferred_model.is_none() && !self.models.is_empty() {
+                self.selected_model = self
+                    .visible_picker_models()
+                    .into_iter()
+                    .next()
+                    .or_else(|| self.models.iter().find(|m| m.enabled.unwrap_or(true)).or_else(|| self.models.first()).cloned());
+            }
+            let global_tl = global_settings
+                .get("defaultThinkingLevel")
+                .and_then(Value::as_str)
+                .and_then(parse_thinking_level_str);
+            let target_pair = self.active_model_pair();
+            let (resolved_tl, _) = resolve_thinking_for_session(
+                &chat_prefs,
+                self.active_session_id.as_deref(),
+                target_pair.as_ref().map(|(p, id)| (p.as_str(), id.as_str())),
+                session_thinking,
+                global_tl,
+            );
+            self.thinking_level = resolved_tl;
             self.clamp_thinking_level_to_model();
             self.sync_stats_context_window();
         }
@@ -838,6 +897,10 @@ impl AppState {
         self.subagents = local_store::list_subagent_profiles_local(Some(&cwd_str));
         self.mcp_project_trusted = local_store::is_project_trusted_local(&cwd_str);
         self.mcp_servers = local_store::read_mcp_servers_local(Some(&cwd_str));
+        let local_plugins = local_store::read_plugins_local(Some(&cwd_str));
+        if !local_plugins.is_empty() || self.plugins.is_empty() {
+            self.plugins = local_plugins;
+        }
 
         let local_tasks = local_store::load_scheduled_tasks_local();
         if !local_tasks.is_empty() || self.scheduled_tasks.is_empty() {
@@ -1178,6 +1241,22 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn effective_model_context_window(&self) -> Option<u64> {
+        let agy_limit = self
+            .selected_model
+            .as_ref()
+            .filter(|m| m.provider == "agy-link")
+            .and_then(|_| self.agy_link_state.as_ref())
+            .map(|s| s.settings.effective_compact_limit)
+            .filter(|&w| w > 0);
+        agy_limit.or_else(|| {
+            self.selected_model
+                .as_ref()
+                .and_then(|m| m.effective_input_limit())
+                .filter(|&w| w > 0)
+        })
+    }
+
     pub fn is_context_window_loading(&self) -> bool {
         self.stats.context_window.is_none()
             && (!self.initial_sidecar_sync_done || self.session_state_loading)
@@ -1186,9 +1265,7 @@ impl AppState {
     pub fn apply_context_tokens(&mut self, tokens: u64) {
         self.stats.context_tokens = Some(tokens);
         if let Some(win) = self
-            .selected_model
-            .as_ref()
-            .and_then(|m| m.effective_input_limit())
+            .effective_model_context_window()
             .or(self.stats.context_window)
             .filter(|&w| w > 0)
         {
@@ -1203,12 +1280,7 @@ impl AppState {
     }
 
     pub fn sync_stats_context_window(&mut self) {
-        if let Some(cw) = self
-            .selected_model
-            .as_ref()
-            .and_then(|m| m.effective_input_limit())
-            .filter(|&w| w > 0)
-        {
+        if let Some(cw) = self.effective_model_context_window() {
             self.stats.context_window = Some(cw);
             if let Some(tokens) = self.stats.context_tokens {
                 self.stats.context_used_pct =
@@ -1218,54 +1290,87 @@ impl AppState {
         }
     }
 
+    fn active_model_pair(&self) -> Option<(String, String)> {
+        self.selected_model
+            .as_ref()
+            .map(|m| (m.provider.clone(), m.id.clone()))
+            .or_else(|| self.pending_preferred_model.clone())
+    }
+
     pub fn restore_model_for_workspace(&mut self, cwd: &Path, cx: &mut Context<Self>) -> bool {
         let cwd_key = cwd.to_string_lossy().into_owned();
-        let saved = crate::app_settings::load_app_settings()
-            .chat
-            .workspace_models
-            .get(&cwd_key)
-            .cloned();
-        let target = saved.or_else(|| {
-            self.sessions
-                .iter()
-                .find(|s| s.cwd.as_deref() == Some(cwd_key.as_str()))
-                .and_then(|s| s.path.as_deref())
-                .and_then(|p| {
-                    let (m, _) = extract_model_and_thinking_from_jsonl(Path::new(p));
-                    m
-                })
-        });
-        if let Some((prov, mid)) = target {
-            if let Some(found) = self
-                .visible_picker_models()
-                .into_iter()
-                .find(|m| m.provider == prov && m.id == mid)
-            {
-                self.selected_model = Some(found);
-                self.clamp_thinking_level_to_model();
-                self.ensure_selected_model_visible(cx);
-                self.sync_stats_context_window();
-                return true;
-            }
+        let chat_prefs = crate::app_settings::load_app_settings().chat;
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        if let Some(pair) = chat_prefs.workspace_models.get(&cwd_key) {
+            candidates.push(pair.clone());
         }
-        false
+        if let Some(pair) = self
+            .sessions
+            .iter()
+            .find(|s| s.cwd.as_deref() == Some(cwd_key.as_str()))
+            .and_then(|s| s.path.as_deref())
+            .and_then(|p| extract_model_and_thinking_from_jsonl(Path::new(p)).0)
+        {
+            candidates.push(pair);
+        }
+        if let (Some(lp), Some(lm)) = (
+            chat_prefs.last_selected_provider.as_deref(),
+            chat_prefs.last_selected_model_id.as_deref(),
+        ) {
+            candidates.push((lp.to_string(), lm.to_string()));
+        }
+        let restored = if !candidates.is_empty() {
+            let r = self.apply_preferred_model_or_defer(&candidates);
+            self.ensure_selected_model_visible(cx);
+            r
+        } else {
+            false
+        };
+        let target_pair = self.active_model_pair();
+        self.thinking_level = saved_thinking_level_from_prefs(
+            &chat_prefs,
+            target_pair.as_ref().map(|(p, id)| (p.as_str(), id.as_str())),
+            None,
+        );
+        self.clamp_thinking_level_to_model();
+        restored
     }
 
     pub fn select_model(&mut self, model: ModelInfo, cx: &mut Context<Self>) {
+        let prov = model.provider.clone();
+        let mid = model.id.clone();
+        let model_key = format!("{prov}:{mid}");
+        let saved_for_model = crate::app_settings::load_app_settings()
+            .chat
+            .model_thinking_levels
+            .get(&model_key)
+            .and_then(|s| parse_thinking_level_str(s));
         self.selected_model = Some(model.clone());
+        self.pending_preferred_model = None;
         self.has_user_selected_model = true;
+        if let Some(lvl) = saved_for_model {
+            self.thinking_level = lvl;
+        }
         self.clamp_thinking_level_to_model();
         self.sync_stats_context_window();
         let clamped_lvl = self.thinking_level;
-        let prov = model.provider.clone();
-        let mid = model.id.clone();
+        let clamped_str = clamped_lvl.as_str().to_string();
         let cwd_key = self.active_cwd.to_string_lossy().into_owned();
+        let active_sid = self.active_session_id.clone();
         crate::app_settings::update_app_settings(|s| {
             s.chat.last_selected_provider = Some(prov.clone());
             s.chat.last_selected_model_id = Some(mid.clone());
             s.chat
                 .workspace_models
                 .insert(cwd_key.clone(), (prov.clone(), mid.clone()));
+            if let Some(ref sid) = active_sid {
+                s.chat
+                    .session_models
+                    .insert(sid.clone(), (prov.clone(), mid.clone()));
+                s.chat
+                    .session_thinking_levels
+                    .insert(sid.clone(), clamped_str.clone());
+            }
         });
         if let Some(sid) = self.active_session_id.clone() {
             if self.sidecar_connected {
@@ -1695,7 +1800,12 @@ impl AppState {
         }
         if let Some(val) = snap.subagents { self.apply_subagents_response(&val); }
         if let Some(val) = snap.skills { self.apply_skills_response(&val); }
-        if let Some(val) = snap.plugins { self.apply_plugins_response(&val); }
+        if let Some(val) = snap.plugins {
+            self.apply_plugins_response(&val);
+        } else if self.plugins.is_empty() {
+            let cwd_str = self.active_cwd.to_string_lossy().into_owned();
+            self.plugins = crate::client::local_store::read_plugins_local(Some(&cwd_str));
+        }
         self.settings_loading = false;
         if let Some(val) = snap.proxy { self.apply_network_proxy_response(&val); }
     }
@@ -1714,6 +1824,7 @@ impl AppState {
             }
         }
 
+        let req_epoch = self.sidecar_reconnect_epoch;
         let (client, cwd_str, active_sid, entity) = (
             self.client.clone(),
             self.active_cwd.to_string_lossy().into_owned(),
@@ -1770,6 +1881,9 @@ impl AppState {
             );
 
             let _ = entity.update(cx, |this, cx| {
+                if this.sidecar_reconnect_epoch != req_epoch {
+                    return;
+                }
                 this.sidecar_connected = true;
                 this.last_sidecar_refresh = std::time::Instant::now();
                 this.subscribe_running_events(cx);
@@ -1807,7 +1921,35 @@ impl AppState {
                     if let Some(arr) = worktrees_val.as_ref().and_then(|v| v.get("worktrees")).and_then(Value::as_array) {
                         this.worktrees = arr.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
                     }
-                    if let Some(val) = agent_state_val { this.apply_agent_state_response(&val); }
+                    if let Some(val) = agent_state_val {
+                        let prev_selected = this.selected_model.clone();
+                        let prev_thinking = this.thinking_level;
+                        this.apply_agent_state_response(&val);
+                        if let Some(ref sel) = prev_selected {
+                            if this.selected_model.as_ref().map(|m| (&m.provider, &m.id)) != Some((&sel.provider, &sel.id)) {
+                                // Keep our resolved preferred model instead of letting cold sidecar fallback clobber it
+                                this.selected_model = Some(sel.clone());
+                                this.thinking_level = prev_thinking;
+                                this.clamp_thinking_level_to_model();
+                            }
+                        }
+                        if !this.is_agent_running && this.pending_preferred_model.is_none() {
+                            let sidecar_model = val.get("state").and_then(|s| s.get("model")).or_else(|| val.get("model")).and_then(|m| {
+                                Some((m.get("provider").and_then(Value::as_str)?.to_string(), m.get("id").and_then(Value::as_str)?.to_string()))
+                            });
+                            let sidecar_tl = val.get("state").and_then(|s| s.get("thinkingLevel")).and_then(Value::as_str).and_then(parse_thinking_level_str);
+                            let differs = match (&sidecar_model, &this.selected_model) {
+                                (Some((sp, sm)), Some(sel)) => sp != &sel.provider || sm != &sel.id || sidecar_tl != Some(this.thinking_level),
+                                (None, Some(_)) => true,
+                                _ => false,
+                            };
+                            if differs {
+                                if let (Some(sid), Some(sel)) = (this.active_session_id.clone(), this.selected_model.clone()) {
+                                    this.spawn_model_thinking_sync(sid, sel.provider, sel.id, cx);
+                                }
+                            }
+                        }
+                    }
                 }
                 this.initial_sidecar_sync_done = true;
                 this.sync_stats_context_window();
@@ -1929,6 +2071,9 @@ impl AppState {
         self.models
             .iter()
             .filter(|m| {
+                if self.disabled_providers.contains(&m.provider) {
+                    return false;
+                }
                 if self
                     .deleted_model_refs
                     .contains(&(m.provider.clone(), m.id.clone()))
@@ -1973,10 +2118,96 @@ impl AppState {
             .collect()
     }
 
+    fn is_model_explicitly_blocked(&self, provider: &str, model_id: &str) -> bool {
+        if self.disabled_providers.contains(provider)
+            || self
+                .deleted_model_refs
+                .contains(&(provider.to_string(), model_id.to_string()))
+        {
+            return true;
+        }
+        if !self.enabled_models_overview.all_enabled {
+            if let Some(ep) = self
+                .enabled_models_overview
+                .providers
+                .iter()
+                .find(|p| p.id == provider)
+            {
+                if let Some(em) = ep.models.iter().find(|em| em.id == model_id) {
+                    if !em.enabled {
+                        return true;
+                    }
+                }
+            }
+        }
+        self.models
+            .iter()
+            .find(|m| m.provider == provider && m.id == model_id)
+            .is_some_and(|m| m.enabled == Some(false))
+    }
+
+    pub(crate) fn apply_preferred_model_or_defer(&mut self, candidates: &[(String, String)]) -> bool {
+        let visible = self.visible_picker_models();
+        let (selected, pending) = select_or_defer_preferred_model(&visible, candidates, |p, id| {
+            self.is_model_explicitly_blocked(p, id)
+        });
+        if let Some(found) = selected {
+            self.selected_model = Some(found);
+            self.pending_preferred_model = None;
+            self.clamp_thinking_level_to_model();
+            self.sync_stats_context_window();
+            return true;
+        }
+        if let Some(pref) = pending {
+            self.pending_preferred_model = Some(pref);
+        }
+        false
+    }
+
+    pub(crate) fn try_resolve_pending_preferred_model(&mut self) -> bool {
+        if self.has_user_selected_model {
+            self.pending_preferred_model = None;
+            return false;
+        }
+        let Some((p, id)) = self.pending_preferred_model.clone() else {
+            return false;
+        };
+        if self.is_model_explicitly_blocked(&p, &id) {
+            self.pending_preferred_model = None;
+            return false;
+        }
+        if let Some(found) = self
+            .visible_picker_models()
+            .into_iter()
+            .find(|m| m.provider == p && m.id == id)
+        {
+            self.selected_model = Some(found);
+            self.pending_preferred_model = None;
+            if !self.has_user_selected_thinking {
+                let chat_prefs = crate::app_settings::load_app_settings().chat;
+                let (resolved_tl, is_auth) = resolve_thinking_for_session(
+                    &chat_prefs,
+                    self.active_session_id.as_deref(),
+                    Some((p.as_str(), id.as_str())),
+                    None,
+                    None,
+                );
+                if is_auth {
+                    self.thinking_level = resolved_tl;
+                }
+            }
+            self.clamp_thinking_level_to_model();
+            self.sync_stats_context_window();
+            return true;
+        }
+        false
+    }
+
     /// Ensures `selected_model` always points to a model currently present in
     /// `visible_picker_models()`. If the previously selected model was deleted or
     /// disabled, falls back to the first visible model and syncs the active session.
     pub fn ensure_selected_model_visible(&mut self, cx: &mut Context<Self>) {
+        let _ = self.try_resolve_pending_preferred_model();
         let visible = self.visible_picker_models();
         let still_visible = self.selected_model.as_ref().is_some_and(|sel| {
             visible
@@ -1986,10 +2217,16 @@ impl AppState {
         if still_visible {
             return;
         }
+        if self.pending_preferred_model.is_some() {
+            self.selected_model = None;
+            return;
+        }
         self.selected_model = visible.into_iter().next();
         self.clamp_thinking_level_to_model();
-        if let (Some(sid), Some(next_model)) = (self.active_session_id.clone(), self.selected_model.clone()) {
-            self.spawn_model_thinking_sync(sid, next_model.provider, next_model.id, cx);
+        if self.initial_sidecar_sync_done {
+            if let (Some(sid), Some(next_model)) = (self.active_session_id.clone(), self.selected_model.clone()) {
+                self.spawn_model_thinking_sync(sid, next_model.provider, next_model.id, cx);
+            }
         }
     }
 
@@ -2015,41 +2252,79 @@ impl AppState {
                     }
                 }
                 Self::sanitize_thinking_levels(&mut m.thinking_levels, &m.thinking_level_map, &nulled);
+                if self.disabled_providers.contains(&m.provider) {
+                    m.enabled = Some(false);
+                }
             }
             self.models = parsed;
-            if self.selected_model.as_ref().is_some_and(|sel| !self.models.iter().any(|m| m.provider == sel.provider && m.id == sel.id)) {
-                self.selected_model = None;
+            self.enrich_thinking_levels_from_config();
+            if let Some(sel) = self.selected_model.clone() {
+                if !self.models.iter().any(|m| m.provider == sel.provider && m.id == sel.id) {
+                    if !self.is_model_explicitly_blocked(&sel.provider, &sel.id) && self.pending_preferred_model.is_none() {
+                        self.pending_preferred_model = Some((sel.provider, sel.id));
+                    }
+                    self.selected_model = None;
+                }
             }
         }
         if let Some(cur) = self.selected_model.clone() {
             if let Some(refreshed) = self.models.iter().find(|m| m.provider == cur.provider && m.id == cur.id).cloned() {
                 self.selected_model = Some(refreshed);
             }
-        } else if !self.has_user_selected_model {
+        }
+        if !self.has_user_selected_model && !self.try_resolve_pending_preferred_model() && self.selected_model.is_none() && self.pending_preferred_model.is_none() {
             let chat_prefs = crate::app_settings::load_app_settings().chat;
             let cwd_key = self.active_cwd.to_string_lossy().into_owned();
-            let preferred = chat_prefs.workspace_models.get(&cwd_key).cloned().or_else(|| {
-                chat_prefs.last_selected_provider.as_deref().zip(chat_prefs.last_selected_model_id.as_deref())
-                    .map(|(lp, lm)| (lp.to_string(), lm.to_string()))
-            });
-            if let Some((lp, lm)) = preferred {
-                if let Some(found) = self.visible_picker_models().into_iter().find(|m| m.provider == lp && m.id == lm) {
-                    self.selected_model = Some(found);
+            let mut candidates: Vec<(String, String)> = Vec::new();
+            if let Some(pair) = chat_prefs.workspace_models.get(&cwd_key) {
+                candidates.push(pair.clone());
+            }
+            if let (Some(lp), Some(lm)) = (
+                chat_prefs.last_selected_provider.as_deref(),
+                chat_prefs.last_selected_model_id.as_deref(),
+            ) {
+                candidates.push((lp.to_string(), lm.to_string()));
+            }
+            if let Some(def) = val.get("defaultModel") {
+                if let (Some(p), Some(id)) = (def.get("provider").and_then(Value::as_str), def.get("modelId").and_then(Value::as_str)) {
+                    candidates.push((p.to_string(), id.to_string()));
                 }
             }
+            let _ = self.apply_preferred_model_or_defer(&candidates);
         }
         if let Some(def) = val.get("defaultModel") {
             if let (Some(p), Some(id)) = (def.get("provider").and_then(Value::as_str), def.get("modelId").and_then(Value::as_str)) {
                 if let Some(idx) = self.selected_model.as_ref().and_then(|cur| self.models.iter().position(|m| m.provider == cur.provider && m.id == cur.id)) {
                     self.selected_model = Some(self.models[idx].clone());
-                } else if let Some(found) = self.models.iter().find(|m| m.provider == p && m.id == id) {
-                    self.selected_model = Some(found.clone());
+                } else if self.pending_preferred_model.is_none() {
+                    if let Some(found) = self.visible_picker_models().into_iter().find(|m| m.provider == p && m.id == id) {
+                        self.selected_model = Some(found);
+                    }
                 }
             }
         }
-        if self.selected_model.is_none() { self.selected_model = self.models.first().cloned(); }
-        if let Some(parsed_tl) = val.get("defaultThinkingLevel").and_then(Value::as_str).and_then(parse_thinking_level_str) {
-            self.thinking_level = parsed_tl;
+        if self.selected_model.is_none() && self.pending_preferred_model.is_none() {
+            self.selected_model = self.visible_picker_models().into_iter().next().or_else(|| self.models.first().cloned());
+        }
+        if !self.has_user_selected_thinking {
+            let chat_prefs = crate::app_settings::load_app_settings().chat;
+            let target_pair = self.active_model_pair();
+            let has_saved = self
+                .active_session_id
+                .as_deref()
+                .and_then(|sid| chat_prefs.session_thinking_levels.get(sid))
+                .or_else(|| {
+                    target_pair
+                        .as_ref()
+                        .and_then(|(p, id)| chat_prefs.model_thinking_levels.get(&format!("{p}:{id}")))
+                })
+                .or(chat_prefs.last_thinking_level.as_ref())
+                .is_some();
+            if !has_saved {
+                if let Some(parsed_tl) = val.get("defaultThinkingLevel").and_then(Value::as_str).and_then(parse_thinking_level_str) {
+                    self.thinking_level = parsed_tl;
+                }
+            }
         }
         self.clamp_thinking_level_to_model();
         self.sync_stats_context_window();
@@ -2119,13 +2394,27 @@ impl AppState {
                     self.selected_model = Some(fresh.clone());
                 }
             }
+            if !self.has_user_selected_thinking {
+                let chat_prefs = crate::app_settings::load_app_settings().chat;
+                let target_pair = self.active_model_pair();
+                let (resolved_tl, is_auth) = resolve_thinking_for_session(
+                    &chat_prefs,
+                    self.active_session_id.as_deref(),
+                    target_pair.as_ref().map(|(p, id)| (p.as_str(), id.as_str())),
+                    None,
+                    None,
+                );
+                if is_auth {
+                    self.thinking_level = resolved_tl;
+                }
+            }
             self.clamp_thinking_level_to_model();
         }
     }
 
     pub fn clamp_thinking_level_to_model(&mut self) {
         let Some(model) = self.selected_model.as_ref() else {
-            self.thinking_level = ThinkingLevel::Off;
+            // Preserve the user's saved/desired thinking level while waiting for models to load.
             return;
         };
         if (!model.reasoning && model.thinking_level_map.is_empty())
@@ -2228,11 +2517,16 @@ impl AppState {
                 let id = p.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                 let name = p.get("name").and_then(Value::as_str).unwrap_or(&id).to_string();
                 let kind = p.get("kind").and_then(Value::as_str).unwrap_or("builtin").to_string();
-                let enabled_count = p.get("enabledCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let prov_disabled = self.disabled_providers.contains(&id);
+                let mut enabled_count = if prov_disabled {
+                    0
+                } else {
+                    p.get("enabledCount").and_then(Value::as_u64).unwrap_or(0) as usize
+                };
                 let models = p.get("models").and_then(Value::as_array).map(|m_arr| {
                     m_arr.iter().map(|m| {
                         let mid = m.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                        let enabled = m.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                        let enabled = !prov_disabled && m.get("enabled").and_then(Value::as_bool).unwrap_or(false);
                         let cw = m.get("contextWindow").and_then(Value::as_u64);
                         if let Some(ex) = self.models.iter_mut().find(|x| x.provider == id && x.id == mid) {
                             if ex.context_window.is_none() { ex.context_window = cw; }
@@ -2245,8 +2539,16 @@ impl AppState {
                             enabled,
                             context_window: cw,
                         }
-                    }).collect()
+                    }).collect::<Vec<_>>()
                 }).unwrap_or_default();
+                if prov_disabled {
+                    enabled_count = 0;
+                    for ex in &mut self.models {
+                        if ex.provider == id {
+                            ex.enabled = Some(false);
+                        }
+                    }
+                }
                 providers.push(EnabledProviderGroup { id, name, kind, enabled_count, models });
             }
         }
@@ -2259,6 +2561,7 @@ impl AppState {
             editable: val.get("editable").and_then(Value::as_bool).unwrap_or(true),
             providers,
         };
+        let _ = self.try_resolve_pending_preferred_model();
     }
 
     fn apply_auth_providers_response(&mut self, val: &Value) {
@@ -2468,26 +2771,47 @@ impl AppState {
         cx.notify();
     }
 
+    fn persist_disabled_providers(&self) {
+        let next: Vec<String> = self.disabled_providers.iter().cloned().collect();
+        crate::app_settings::update_app_settings(|s| s.chat.disabled_providers = next);
+    }
+
     fn mutate_enabled_models(
         &mut self,
         op_key: String,
         enabled: bool,
         local_refs: Vec<String>,
         sidecar_payload: Value,
-        apply_local: impl FnOnce(&mut Self),
+        apply_local: impl FnOnce(&mut Self) + 'static,
         on_success_cleanup: impl FnOnce(&mut Self) + 'static,
         cx: &mut Context<Self>,
     ) {
         if !self.begin_async_op(op_key.clone(), cx) {
             return;
         }
+        let prev_overview = self.enabled_models_overview.clone();
+        let prev_models_enabled: Vec<((String, String), Option<bool>)> = self
+            .models
+            .iter()
+            .map(|m| ((m.provider.clone(), m.id.clone()), m.enabled))
+            .collect();
+        let prev_disabled = self.disabled_providers.clone();
+
         if !self.sidecar_connected {
+            let seed_all: Vec<String> = self
+                .models
+                .iter()
+                .filter(|m| m.enabled.unwrap_or(true))
+                .map(|m| format!("{}/{}", m.provider, m.id))
+                .collect();
             let _ = crate::client::local_store::update_enabled_models_local(&json!({
                 "action": "set",
                 "models": local_refs,
                 "enabled": enabled,
+                "seedAll": seed_all,
             }));
             apply_local(self);
+            self.persist_disabled_providers();
             on_success_cleanup(self);
             self.ensure_selected_model_visible(cx);
             self.end_async_op(&op_key, cx);
@@ -2495,6 +2819,14 @@ impl AppState {
             self.show_success_toast(msg, cx);
             return;
         }
+
+        // Apply optimistically so provider/model switches never flicker or snap back while RPC runs,
+        // and bump the refresh epoch so stale in-flight snapshots cannot overwrite this edit.
+        self.sidecar_reconnect_epoch = self.sidecar_reconnect_epoch.wrapping_add(1);
+        apply_local(self);
+        self.persist_disabled_providers();
+        cx.notify();
+
         let client = self.client.clone();
         let entity = cx.entity().clone();
         cx.spawn(async move |_, cx| {
@@ -2505,13 +2837,26 @@ impl AppState {
                     Ok(res) => {
                         on_success_cleanup(s);
                         s.apply_enabled_models_response(&res);
+                        if enabled {
+                            s.refresh_available_models_async(cx);
+                        }
                         s.ensure_selected_model_visible(cx);
-                        s.refresh_from_sidecar(cx);
                         let msg = crate::i18n::tr(s.locale, "toast.modelUpdated");
                         s.show_success_toast(msg, cx);
                     }
-                    Err(e) => s.show_error_toast(e.to_string(), cx),
+                    Err(e) => {
+                        s.enabled_models_overview = prev_overview;
+                        for m in &mut s.models {
+                            if let Some((_, prev_en)) = prev_models_enabled.iter().find(|((p, id), _)| *p == m.provider && *id == m.id) {
+                                m.enabled = *prev_en;
+                            }
+                        }
+                        s.disabled_providers = prev_disabled;
+                        s.persist_disabled_providers();
+                        s.show_error_toast(e.to_string(), cx);
+                    }
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -2527,6 +2872,7 @@ impl AppState {
             format!("provider:enable:{provider_id}"), enabled, local_refs,
             json!({ "op": "provider", "provider": provider_id, "enabled": enabled, "cwd": cwd }),
             move |s| {
+                if enabled { s.disabled_providers.remove(&pid_local); } else { s.disabled_providers.insert(pid_local.clone()); }
                 for prov in &mut s.enabled_models_overview.providers {
                     if prov.id == pid_local {
                         for m in &mut prov.models { m.enabled = enabled; }
@@ -2546,6 +2892,11 @@ impl AppState {
             format!("model:enable:{model_ref}"), enabled, vec![model_ref.clone()],
             json!({ "op": "models", "refs": [model_ref], "enabled": enabled, "cwd": cwd }),
             move |s| {
+                if enabled {
+                    if let Some((prov_id, _)) = ref_local.split_once('/') {
+                        s.disabled_providers.remove(prov_id);
+                    }
+                }
                 for prov in &mut s.enabled_models_overview.providers {
                     for m in &mut prov.models {
                         if m.model_ref == ref_local || format!("{}/{}", prov.id, m.id) == ref_local { m.enabled = enabled; }
@@ -2553,6 +2904,28 @@ impl AppState {
                     prov.enabled_count = prov.models.iter().filter(|m| m.enabled).count();
                 }
                 for m in &mut s.models { if format!("{}/{}", m.provider, m.id) == ref_local { m.enabled = Some(enabled); } }
+                if !enabled {
+                    if let Some((prov_id, _)) = ref_local.split_once('/') {
+                        let any_visible_enabled = if let Some(cfg) = s.configured_providers.iter().find(|p| p.id == prov_id) {
+                            cfg.models.iter().any(|cm| {
+                                s.models
+                                    .iter()
+                                    .find(|m| m.provider == prov_id && m.id == cm.id)
+                                    .and_then(|m| m.enabled)
+                                    .unwrap_or(false)
+                            })
+                        } else {
+                            s.enabled_models_overview
+                                .providers
+                                .iter()
+                                .find(|p| p.id == prov_id)
+                                .is_some_and(|p| p.enabled_count > 0)
+                        };
+                        if !any_visible_enabled {
+                            s.disabled_providers.insert(prov_id.to_string());
+                        }
+                    }
+                }
             },
             move |s| {
                 if enabled { if let Some((p, id)) = ref_clean.split_once('/') { s.deleted_model_refs.remove(&(p.to_string(), id.to_string())); } }
@@ -2630,6 +3003,7 @@ impl AppState {
             let local_cfg = crate::client::local_store::read_models_config_local();
             let _ = entity.update(cx, |s, cx| {
                 s.expanded_configured_providers.remove(&provider_id);
+                if s.disabled_providers.remove(&provider_id) { s.persist_disabled_providers(); }
                 s.settings_deleting_keys.remove(&del_key);
                 if s.discover_error.as_ref().is_some_and(|(pid, _)| pid == &provider_id) { s.discover_error = None; }
                 for m in &s.models { if m.provider == provider_id { s.deleted_model_refs.insert((provider_id.clone(), m.id.clone())); } }
@@ -2863,7 +3237,10 @@ impl AppState {
                     };
                     if let Some(sid) = this.active_session_id.as_deref() {
                         if let Some(p) = this.sessions.iter().find(|s| s.id == sid).and_then(|s| s.path.as_deref()) {
-                            let cw = this.selected_model.as_ref().and_then(|m| m.context_window).filter(|&w| w > 0);
+                            let cw = this
+                                .effective_model_context_window()
+                                .or(this.stats.context_window)
+                                .filter(|&w| w > 0);
                             check_path = Some((sid.to_string(), PathBuf::from(p), cw));
                         }
                     }
@@ -2894,7 +3271,16 @@ impl AppState {
                                             for m in &mut next_parsed { m.id = this.controller.alloc_msg_id(); }
                                             this.messages = next_parsed;
                                             this.branch_siblings = siblings;
+                                            let prev_ctx_win = this.stats.context_window;
+                                            let prev_ctx_tok = this.stats.context_tokens;
                                             this.stats = stats;
+                                            if this.stats.context_window.is_none() {
+                                                this.stats.context_window = prev_ctx_win;
+                                            }
+                                            if this.stats.context_tokens.is_none() {
+                                                this.stats.context_tokens = prev_ctx_tok;
+                                            }
+                                            this.sync_stats_context_window();
                                             this.set_todos(todos);
                                             this.sync_tool_subagent_runs_from_messages();
                                             cx.notify();
@@ -3190,6 +3576,11 @@ impl AppState {
     }
 
     pub fn apply_plugins_response(&mut self, val: &Value) {
+        if val.get("packages").and_then(Value::as_array).is_none()
+            && val.get("plugins").and_then(Value::as_array).is_none()
+        {
+            return;
+        }
         self.plugins = if let Some(arr) = val.get("packages").and_then(Value::as_array) {
             arr.iter()
                 .filter_map(|p| {
@@ -3275,17 +3666,67 @@ impl AppState {
         }
         if let Some(ac) = st.get("autoCompactionEnabled").and_then(Value::as_bool) { self.auto_compaction = ac; }
         if let Some(ar) = st.get("autoRetryEnabled").and_then(Value::as_bool) { self.auto_retry = ar; }
-        if let Some(parsed) = st.get("thinkingLevel").and_then(Value::as_str).and_then(parse_thinking_level_str) {
-            self.thinking_level = parsed;
-        }
-        if let Some(m_obj) = st.get("model") {
-            if let (Some(p), Some(id)) = (m_obj.get("provider").and_then(Value::as_str), m_obj.get("id").and_then(Value::as_str)) {
-                if let Some(found) = self.visible_picker_models().into_iter().find(|m| m.provider == p && m.id == id) {
+        let chat_prefs = crate::app_settings::load_app_settings().chat;
+        let saved_session_model = self
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| chat_prefs.session_models.get(sid))
+            .cloned();
+        let sidecar_model_pair = st.get("model").and_then(|m_obj| {
+            Some((
+                m_obj.get("provider").and_then(Value::as_str)?.to_string(),
+                m_obj.get("id").and_then(Value::as_str)?.to_string(),
+            ))
+        });
+        if let Some((ref p, ref id)) = sidecar_model_pair {
+            let deferring_other = self
+                .pending_preferred_model
+                .as_ref()
+                .is_some_and(|(pp, pid)| pp != p || pid != id);
+            let keeping_saved_session_model = saved_session_model.as_ref().is_some_and(|(sp, sid)| {
+                (sp != p || sid != id)
+                    && self
+                        .selected_model
+                        .as_ref()
+                        .is_some_and(|m| m.provider == *sp && m.id == *sid)
+            });
+            if !self.has_user_selected_model && !deferring_other && !keeping_saved_session_model {
+                if let Some(found) = self.visible_picker_models().into_iter().find(|m| m.provider == *p && m.id == *id) {
                     self.selected_model = Some(found);
+                    self.pending_preferred_model = None;
+                } else if !self.is_model_explicitly_blocked(p, id) && self.pending_preferred_model.is_none() {
+                    self.pending_preferred_model = Some((p.clone(), id.clone()));
+                    if self.selected_model.is_some() {
+                        self.selected_model = None;
+                    }
                 }
             }
-            if self.stats.context_window.is_none() {
-                if let Some(w) = m_obj.get("contextWindow").and_then(Value::as_u64).filter(|&w| w > 0) {
+        }
+        let sidecar_matches_active = match (&sidecar_model_pair, &self.selected_model) {
+            (Some((sp, sid)), Some(sel)) => sp == &sel.provider && sid == &sel.id,
+            _ => false,
+        };
+        let has_saved_thinking = self
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| chat_prefs.session_thinking_levels.get(sid))
+            .is_some()
+            || self
+                .active_model_pair()
+                .and_then(|(p, id)| chat_prefs.model_thinking_levels.get(&format!("{p}:{id}")))
+                .is_some();
+        if !self.has_user_selected_thinking
+            && !has_saved_thinking
+            && self.pending_preferred_model.is_none()
+            && sidecar_matches_active
+        {
+            if let Some(parsed) = st.get("thinkingLevel").and_then(Value::as_str).and_then(parse_thinking_level_str) {
+                self.thinking_level = parsed;
+            }
+        }
+        if let Some(m_obj) = st.get("model") {
+            if let Some(w) = m_obj.get("contextWindow").and_then(Value::as_u64).filter(|&w| w > 0) {
+                if self.stats.context_window.is_none() || sidecar_matches_active {
                     self.stats.context_window = Some(w);
                 }
             }
@@ -3301,7 +3742,7 @@ impl AppState {
             let win = cu.get("contextWindow").and_then(Value::as_u64);
             let tok = cu.get("tokens").and_then(Value::as_u64);
             let pct = cu.get("percent").and_then(Value::as_f64).map(|p| p as f32);
-            if let Some(w) = self.selected_model.as_ref().and_then(|m| m.effective_input_limit()).or(win) {
+            if let Some(w) = self.effective_model_context_window().or(win) {
                 self.stats.context_window = Some(w);
             }
             let effective_tok = match (self.stats.context_tokens, tok) {
@@ -3353,22 +3794,25 @@ impl AppState {
             .map(|s| SharedString::from(s.to_string()))
             .or_else(|| self.selected_model.as_ref().map(ModelInfo::display_label));
 
-        if let Some(last) = self.messages.last_mut() {
-            if last.role == MessageRole::Assistant && last.is_streaming {
-                if !text.is_empty() {
-                    last.content = text;
-                }
-                if !thinking.is_empty() {
-                    last.thinking = SharedString::from(thinking);
-                }
-                if !steps.is_empty() {
-                    last.process_steps = steps;
-                }
-                if !tool_calls.is_empty() {
-                    last.tool_calls = tool_calls;
-                }
-                return;
+        if let Some(last) = self
+            .messages
+            .last_mut()
+            .filter(|m| m.role == MessageRole::Assistant && (m.is_streaming || self.is_agent_running))
+        {
+            last.is_streaming = true;
+            if last.content.is_empty() && !text.is_empty() {
+                last.content = text;
             }
+            if last.thinking.is_empty() && !thinking.is_empty() {
+                last.thinking = SharedString::from(thinking);
+            }
+            if last.process_steps.is_empty() && !steps.is_empty() {
+                last.process_steps = steps;
+            }
+            if last.tool_calls.is_empty() && !tool_calls.is_empty() {
+                last.tool_calls = tool_calls;
+            }
+            return;
         }
         let id = self.controller.alloc_msg_id();
         let mut msg = ChatMessage::simple(id, MessageRole::Assistant, text);
@@ -3477,6 +3921,9 @@ impl AppState {
                 .unwrap_or_else(user_home);
         }
         let cwd = self.active_cwd.clone();
+        self.has_user_selected_model = false;
+        self.has_user_selected_thinking = false;
+        self.pending_preferred_model = None;
         self.restore_model_for_workspace(&cwd, cx);
         self.refresh_branch_async(cx);
         self.active_page = WorkspacePage::Chat;
@@ -3710,6 +4157,9 @@ impl AppState {
         self.pending_ui_request = None;
         self.dialog_queue.clear();
         self.questionnaire_request_id = None;
+        self.has_user_selected_model = false;
+        self.has_user_selected_thinking = false;
+        self.pending_preferred_model = None;
         if !self.suppress_next_prompt_reload {
             self.is_agent_running = self.running_session_ids.contains(&session_id);
         }
@@ -3747,8 +4197,7 @@ impl AppState {
 
         self.messages.clear();
         self.branch_siblings.clear();
-        let mut restored_local_model = false;
-        if let Some(ref p) = local_jsonl_path {
+        let restored_local_model = if let Some(ref p) = local_jsonl_path {
             let (parsed, siblings) = parse_session_jsonl_with_siblings(p, None, &mut self.controller.next_local_msg_id);
             if !parsed.is_empty() { self.messages = parsed; }
             self.branch_siblings = siblings;
@@ -3759,30 +4208,50 @@ impl AppState {
             }
             self.sync_tool_subagent_runs_from_messages();
             let (extracted_model, extracted_thinking) = extract_model_and_thinking_from_jsonl(p);
-            if let Some((prov, mid)) = extracted_model {
-                if let Some(found) = self.visible_picker_models().into_iter().find(|m| m.provider == prov && m.id == mid) {
-                    self.selected_model = Some(found);
-                    restored_local_model = true;
-                }
+            let chat_prefs = crate::app_settings::load_app_settings().chat;
+            let mut candidates: Vec<(String, String)> = Vec::new();
+            if let Some(sess_pair) = chat_prefs.session_models.get(&session_id) {
+                candidates.push(sess_pair.clone());
             }
-            if !restored_local_model {
-                let cwd = self.active_cwd.clone();
-                restored_local_model = self.restore_model_for_workspace(&cwd, cx);
+            if let Some(pair) = extracted_model {
+                candidates.push(pair);
             }
-            self.thinking_level = extracted_thinking.unwrap_or(ThinkingLevel::Medium);
+            let cwd_key = self.active_cwd.to_string_lossy().into_owned();
+            if let Some(ws_pair) = chat_prefs.workspace_models.get(&cwd_key) {
+                candidates.push(ws_pair.clone());
+            }
+            if let (Some(lp), Some(lm)) = (
+                chat_prefs.last_selected_provider.as_deref(),
+                chat_prefs.last_selected_model_id.as_deref(),
+            ) {
+                candidates.push((lp.to_string(), lm.to_string()));
+            }
+            let restored = self.apply_preferred_model_or_defer(&candidates);
+            let target_pair = self.active_model_pair();
+            let (resolved_tl, is_auth_tl) = resolve_thinking_for_session(
+                &chat_prefs,
+                Some(session_id.as_str()),
+                target_pair.as_ref().map(|(p, id)| (p.as_str(), id.as_str())),
+                extracted_thinking,
+                None,
+            );
+            self.thinking_level = resolved_tl;
+            let _ = is_auth_tl;
             self.clamp_thinking_level_to_model();
             self.ensure_selected_model_visible(cx);
-            let resolved_ctx_win = self.selected_model.as_ref().and_then(|m| m.context_window).filter(|&w| w > 0);
+            let resolved_ctx_win = self.effective_model_context_window();
             self.stats = compute_stats_from_jsonl(p, resolved_ctx_win);
             self.sync_stats_context_window();
             self.merge_session_artifacts(&session_id, false);
+            restored
         } else {
             let cwd = self.active_cwd.clone();
-            restored_local_model = self.restore_model_for_workspace(&cwd, cx);
+            let restored = self.restore_model_for_workspace(&cwd, cx);
             self.clamp_thinking_level_to_model();
             self.ensure_selected_model_visible(cx);
             self.sync_stats_context_window();
-        }
+            restored
+        };
         cx.notify();
 
         if self.sidecar_connected { self.connect_session_sse(session_id.clone(), cx); }
@@ -3823,24 +4292,39 @@ impl AppState {
                 }
                 if let Some(st_val) = agent_state {
                     let prev_selected = this.selected_model.clone();
+                    let prev_pending = this.pending_preferred_model.clone();
+                    let prev_thinking = this.thinking_level;
                     this.apply_agent_state_response(&st_val);
                     let sidecar_model = st_val.get("state").and_then(|s| s.get("model")).or_else(|| st_val.get("model")).and_then(|m| {
                         Some((m.get("provider").and_then(Value::as_str)?.to_string(), m.get("id").and_then(Value::as_str)?.to_string()))
                     });
+                    let sidecar_tl = st_val.get("state").and_then(|s| s.get("thinkingLevel")).and_then(Value::as_str).and_then(parse_thinking_level_str);
                     let stale = sidecar_model.as_ref().map_or(true, |(p, id)| !this.visible_picker_models().iter().any(|m| m.provider == *p && m.id == *id));
                     if restored_local_model {
                         if let Some(local_m) = prev_selected {
                             this.selected_model = Some(local_m);
+                            this.pending_preferred_model = None;
+                            this.thinking_level = prev_thinking;
                             this.clamp_thinking_level_to_model();
                             this.sync_stats_context_window();
                         }
+                    } else if let Some(ref pend) = prev_pending {
+                        let resolved_exact = this
+                            .selected_model
+                            .as_ref()
+                            .is_some_and(|m| m.provider == pend.0 && m.id == pend.1);
+                        if !resolved_exact {
+                            this.pending_preferred_model = prev_pending;
+                            this.selected_model = None;
+                            this.thinking_level = prev_thinking;
+                        }
                     }
                     let differs = match (&sidecar_model, &this.selected_model) {
-                        (Some((sp, sm)), Some(sel)) => sp != &sel.provider || sm != &sel.id,
+                        (Some((sp, sm)), Some(sel)) => sp != &sel.provider || sm != &sel.id || sidecar_tl != Some(this.thinking_level),
                         (None, Some(_)) => true,
                         _ => false,
                     };
-                    if (stale || differs) && !this.is_agent_running {
+                    if (stale || differs) && !this.is_agent_running && this.pending_preferred_model.is_none() {
                         if let (Some(sid), Some(nm)) = (this.active_session_id.clone(), this.selected_model.clone()) {
                             this.spawn_model_thinking_sync(sid, nm.provider, nm.id, cx);
                         }
@@ -4022,6 +4506,10 @@ impl AppState {
     }
 
     fn append_thinking_delta(last: &mut ChatMessage, td: &str) {
+        let mut s = String::with_capacity(last.thinking.len() + td.len());
+        s.push_str(last.thinking.as_ref());
+        s.push_str(td);
+        last.thinking = SharedString::from(s);
         if let Some(ProcessStep::Thinking(prev_t)) = last.process_steps.last_mut() {
             let mut next = String::with_capacity(prev_t.len() + td.len());
             next.push_str(prev_t.as_ref());
@@ -4228,7 +4716,15 @@ impl AppState {
             }
         }
         match ev_type {
-            "thinking_start" => last.process_steps.push(ProcessStep::Thinking(SharedString::default())),
+            "thinking_start" => {
+                if self.continuing_msg_id != Some(last.id) && !last.content.trim().is_empty() {
+                    let intermediate = std::mem::take(&mut last.content);
+                    last.process_steps.push(ProcessStep::Thinking(SharedString::from(intermediate)));
+                }
+                if !matches!(last.process_steps.last(), Some(ProcessStep::Thinking(t)) if t.trim().is_empty()) {
+                    last.process_steps.push(ProcessStep::Thinking(SharedString::default()));
+                }
+            }
             "thinking_delta" => {
                 if let Some(td) = assistant_message_event.as_ref().and_then(|ev| ev.get("delta")).and_then(Value::as_str) {
                     Self::append_thinking_delta(last, td);
@@ -4241,11 +4737,19 @@ impl AppState {
                     } else if !last.process_steps.iter().rev().take(3).any(|s| matches!(s, ProcessStep::Thinking(p) if p.as_ref() == full)) {
                         last.process_steps.push(ProcessStep::Thinking(SharedString::from(full.to_string())));
                     }
+                } else if matches!(last.process_steps.last(), Some(ProcessStep::Thinking(t)) if t.trim().is_empty()) {
+                    last.process_steps.pop();
                 }
             }
             "text_start" => {
-                if self.continuing_msg_id == Some(last.id) { last.content = self.continuing_prefix_text.clone(); }
-                else { last.content.clear(); }
+                if self.continuing_msg_id == Some(last.id) {
+                    last.content = self.continuing_prefix_text.clone();
+                } else if !last.content.trim().is_empty() {
+                    let intermediate = std::mem::take(&mut last.content);
+                    last.process_steps.push(ProcessStep::Thinking(SharedString::from(intermediate)));
+                } else {
+                    last.content.clear();
+                }
             }
             "text_delta" => {
                 if let Some(d) = assistant_message_event.as_ref().and_then(|ev| ev.get("delta")).and_then(Value::as_str) {
@@ -4542,10 +5046,30 @@ impl AppState {
                                 || prev.available_models != parsed.available_models
                                 || prev.settings.hidden_models != parsed.settings.hidden_models
                                 || prev.settings.selected_models != parsed.settings.selected_models
+                                || prev.settings.auto_compact_override != parsed.settings.auto_compact_override
+                                || prev.settings.effective_compact_limit != parsed.settings.effective_compact_limit
                         });
+                        let new_limit = parsed.settings.effective_compact_limit;
+                        if new_limit > 0 {
+                            for m in &mut self.models {
+                                if m.provider == "agy-link" {
+                                    m.context_window = Some(new_limit);
+                                }
+                            }
+                            if let Some(sel) = self.selected_model.as_mut().filter(|m| m.provider == "agy-link") {
+                                sel.context_window = Some(new_limit);
+                            }
+                        }
                         self.agy_link_state = Some(parsed);
                         self.sync_agy_selected_model_visibility(cx);
-                        if catalog_changed { self.refresh_available_models_async(cx); }
+                        self.sync_stats_context_window();
+                        if catalog_changed {
+                            self.refresh_available_models_async(cx);
+                            self.refresh_enabled_models_async(cx);
+                            if let Some(sid) = self.active_session_id.clone() {
+                                self.sync_active_agent_state(sid, cx);
+                            }
+                        }
                     }
                 } else if key.contains("todo") {
                     let parsed = parse_todo_widget_lines(&lines);
@@ -4671,10 +5195,16 @@ impl AppState {
                 let raw_summary = summary.or_else(|| result.as_ref().and_then(|r| r.get("summary")).and_then(Value::as_str).map(String::from)).unwrap_or_default();
                 let tokens_before = result.as_ref().and_then(|r| r.get("tokensBefore")).and_then(Value::as_u64);
                 let (summary_markdown, read_files, modified_files) = parse_compaction_summary(&raw_summary);
-                for msg in self.messages.iter_mut().rev() {
-                    if let Some(ProcessStep::Compaction(c)) = msg.process_steps.iter_mut().rev().find(|s| matches!(s, ProcessStep::Compaction(c) if c.is_running)) {
-                        c.is_running = false;
-                        if !was_aborted {
+                let mut remove_empty_system_idx: Option<usize> = None;
+                for (msg_idx, msg) in self.messages.iter_mut().enumerate().rev() {
+                    if let Some(step_pos) = msg.process_steps.iter().rposition(|s| matches!(s, ProcessStep::Compaction(c) if c.is_running)) {
+                        if was_aborted {
+                            msg.process_steps.remove(step_pos);
+                            if msg.role == MessageRole::System && msg.process_steps.is_empty() && msg.content.trim().is_empty() {
+                                remove_empty_system_idx = Some(msg_idx);
+                            }
+                        } else if let ProcessStep::Compaction(c) = &mut msg.process_steps[step_pos] {
+                            c.is_running = false;
                             c.summary_markdown = summary_markdown;
                             c.tokens_before = tokens_before;
                             c.read_files = read_files;
@@ -4688,6 +5218,9 @@ impl AppState {
                         }
                         break;
                     }
+                }
+                if let Some(idx) = remove_empty_system_idx {
+                    self.messages.remove(idx);
                 }
                 if self.status_banner.as_deref() == Some("Compacting session context...") { self.status_banner = None; }
                 if !was_aborted {
@@ -4947,11 +5480,38 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok(val) = client.get_models(Some(&cwd_str)).await {
                 let _ = entity.update(cx, |this, cx| {
+                    let had_pending = this.pending_preferred_model.is_some();
                     this.apply_models_response(&val);
                     this.enrich_thinking_levels_from_config();
                     this.sync_agy_selected_model_visibility(cx);
                     this.ensure_selected_model_visible(cx);
+                    if had_pending && this.pending_preferred_model.is_none() {
+                        if let (Some(sid), Some(sel)) = (this.active_session_id.clone(), this.selected_model.clone()) {
+                            this.spawn_model_thinking_sync(sid, sel.provider, sel.id, cx);
+                        }
+                    }
                     cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn refresh_enabled_models_async(&mut self, cx: &mut Context<Self>) {
+        if !self.sidecar_connected {
+            return;
+        }
+        let client = self.client.clone();
+        let cwd_str = self.active_cwd.to_string_lossy().into_owned();
+        let epoch = self.sidecar_reconnect_epoch;
+        let entity = cx.entity().clone();
+        cx.spawn(async move |_, cx| {
+            if let Ok(val) = client.get_enabled_models(Some(&cwd_str)).await {
+                let _ = entity.update(cx, |this, cx| {
+                    if this.sidecar_reconnect_epoch == epoch {
+                        this.apply_enabled_models_response(&val);
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -5007,20 +5567,33 @@ impl AppState {
     ) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let seq = self.toast_seq;
+        let ttl = std::time::Duration::from_secs(4);
         self.toast_kind = kind;
         self.toast_message = Some(msg.into());
+        self.toast_expires_at = Some(std::time::Instant::now() + ttl);
         cx.notify();
         let entity = cx.entity().downgrade();
+        let timer = cx.background_executor().timer(ttl);
         cx.spawn(async move |_, cx| {
-            smol::Timer::after(std::time::Duration::from_secs(4)).await;
+            timer.await;
             let _ = entity.update(cx, |s, cx| {
                 if s.toast_seq == seq {
                     s.toast_message = None;
+                    s.toast_expires_at = None;
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        if self.toast_message.is_some() {
+            self.toast_seq = self.toast_seq.wrapping_add(1);
+            self.toast_message = None;
+            self.toast_expires_at = None;
+            cx.notify();
+        }
     }
 
     pub fn show_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) { self.show_toast_with_kind(ToastKind::Info, msg, cx); }
@@ -5091,6 +5664,11 @@ impl AppState {
         self.sessions.retain(|s| s.id != id);
         self.temp_chat_ids.remove(&id);
         crate::client::local_store::unregister_temp_chat(&id);
+        let id_clean = id.clone();
+        crate::app_settings::update_app_settings(|s| {
+            s.chat.session_models.remove(&id_clean);
+            s.chat.session_thinking_levels.remove(&id_clean);
+        });
         if self.active_session_id.as_deref() == Some(id.as_str()) {
             self.start_new_composer(self.active_workspace_kind, cx);
         }
@@ -5112,6 +5690,21 @@ impl AppState {
 
     pub fn set_thinking_level_choice(&mut self, level: ThinkingLevel, cx: &mut Context<Self>) {
         self.thinking_level = level;
+        self.has_user_selected_thinking = true;
+        let level_str = level.as_str().to_string();
+        let model_key = self
+            .active_model_pair()
+            .map(|(p, id)| format!("{p}:{id}"));
+        let active_sid = self.active_session_id.clone();
+        crate::app_settings::update_app_settings(|s| {
+            s.chat.last_thinking_level = Some(level_str.clone());
+            if let Some(ref key) = model_key {
+                s.chat.model_thinking_levels.insert(key.clone(), level_str.clone());
+            }
+            if let Some(ref sid) = active_sid {
+                s.chat.session_thinking_levels.insert(sid.clone(), level_str.clone());
+            }
+        });
         if let Some(sid) = self.active_session_id.clone() {
             if self.sidecar_connected {
                 let client = self.client.clone();
@@ -5445,15 +6038,39 @@ impl AppState {
         if self.is_agent_running {
             if let Some(sid) = self.active_session_id.clone() {
                 if self.sidecar_connected {
+                    for m in &mut self.messages {
+                        if m.role == MessageRole::Assistant {
+                            m.is_streaming = false;
+                        }
+                    }
+                    let msg_id = self.controller.alloc_msg_id();
+                    let mut user_msg = ChatMessage::simple(msg_id, MessageRole::User, item.text.clone());
+                    user_msg.attachments = item.attachments.clone();
+                    self.messages.push(user_msg);
+
+                    let images_payload: Vec<Value> = item
+                        .attachments
+                        .iter()
+                        .filter_map(|att| {
+                            let data = att.base64_data.as_ref().filter(|_| att.is_image())?;
+                            Some(json!({ "type": "image", "data": data, "mimeType": att.mime.as_ref() }))
+                        })
+                        .collect();
+                    let mut cmd = json!({ "type": "steer", "message": item.text });
+                    if !images_payload.is_empty() {
+                        if let Some(obj) = cmd.as_object_mut() {
+                            obj.insert("images".to_string(), Value::Array(images_payload));
+                        }
+                    }
+
                     let client = self.client.clone();
-                    let msg_text = item.text.clone();
-                    cx.spawn(async move |_, _| {
-                        let _ = client
-                            .send_agent_command(
-                                &sid,
-                                json!({ "type": "steer", "message": msg_text }),
-                            )
-                            .await;
+                    let entity = cx.entity().clone();
+                    cx.spawn(async move |_, cx| {
+                        if let Err(err) = client.send_agent_command(&sid, cmd).await {
+                            let _ = entity.update(cx, |this, cx| {
+                                this.show_error_toast(format!("Failed to send steered message: {err}"), cx);
+                            });
+                        }
                     })
                     .detach();
                     cx.notify();
@@ -5577,9 +6194,18 @@ impl AppState {
 
     pub fn refresh_settings_data(&mut self, cx: &mut Context<Self>) {
         self.settings_loading = true;
+        let sidecar_booting = self._sidecar.as_mut().is_some_and(|sc| sc.is_alive());
         let (client, cwd_str, entity) = (self.client.clone(), self.active_cwd.to_string_lossy().into_owned(), cx.entity().clone());
         cx.spawn(async move |_, cx| {
-            if client.health().await.is_err() {
+            let mut health_ok = client.health().await.is_ok();
+            if !health_ok && sidecar_booting {
+                for _ in 0..4 {
+                    smol::Timer::after(std::time::Duration::from_millis(350)).await;
+                    health_ok = client.health().await.is_ok();
+                    if health_ok { break; }
+                }
+            }
+            if !health_ok {
                 let _ = entity.update(cx, |this, cx| {
                     this.sidecar_connected = false;
                     this.settings_loading = false;
@@ -5620,6 +6246,56 @@ fn parse_thinking_level_str(raw: &str) -> Option<ThinkingLevel> {
         "xhigh" | "max" => Some(ThinkingLevel::XHigh),
         _ => None,
     }
+}
+
+fn saved_thinking_level_from_prefs(
+    chat_prefs: &crate::app_settings::ChatSettings,
+    model_pair: Option<(&str, &str)>,
+    global_fallback: Option<ThinkingLevel>,
+) -> ThinkingLevel {
+    resolve_thinking_for_session(chat_prefs, None, model_pair, None, global_fallback).0
+}
+
+/// Resolves the effective thinking level for a session + model, along with whether the
+/// result came from an explicit user preference in `picrust-settings.json` (which must
+/// not be clobbered by stale/clamped sidecar `agent_state` responses).
+/// Priority: per-session override -> per-model preference -> session JSONL -> last global -> global settings -> Medium.
+fn resolve_thinking_for_session(
+    chat_prefs: &crate::app_settings::ChatSettings,
+    session_id: Option<&str>,
+    model_pair: Option<(&str, &str)>,
+    jsonl_thinking: Option<ThinkingLevel>,
+    global_fallback: Option<ThinkingLevel>,
+) -> (ThinkingLevel, bool) {
+    if let Some(sid) = session_id {
+        if let Some(lvl) = chat_prefs
+            .session_thinking_levels
+            .get(sid)
+            .and_then(|s| parse_thinking_level_str(s))
+        {
+            return (lvl, true);
+        }
+    }
+    if let Some((p, id)) = model_pair {
+        if let Some(lvl) = chat_prefs
+            .model_thinking_levels
+            .get(&format!("{p}:{id}"))
+            .and_then(|s| parse_thinking_level_str(s))
+        {
+            return (lvl, true);
+        }
+    }
+    if let Some(lvl) = jsonl_thinking {
+        return (lvl, false);
+    }
+    if let Some(lvl) = chat_prefs
+        .last_thinking_level
+        .as_deref()
+        .and_then(parse_thinking_level_str)
+    {
+        return (lvl, true);
+    }
+    (global_fallback.unwrap_or(ThinkingLevel::Medium), false)
 }
 
 fn resolve_git_branch(cwd: &Path) -> Option<SharedString> {
@@ -5829,6 +6505,112 @@ mod thinking_enrichment_tests {
 
         AppState::sanitize_thinking_levels(&mut levels, &map, &nulled);
         assert_eq!(levels, vec!["low", "medium", "high"]);
+    }
+}
+
+fn select_or_defer_preferred_model(
+    visible: &[ModelInfo],
+    candidates: &[(String, String)],
+    mut is_blocked: impl FnMut(&str, &str) -> bool,
+) -> (Option<ModelInfo>, Option<(String, String)>) {
+    for (p, id) in candidates {
+        if p.is_empty() || id.is_empty() || is_blocked(p, id) {
+            continue;
+        }
+        if let Some(found) = visible.iter().find(|m| m.provider == *p && m.id == *id).cloned() {
+            return (Some(found), None);
+        }
+        // Highest-priority unblocked candidate is still waiting on async plugin/sidecar load:
+        // defer rather than latching onto a random fallback model.
+        return (None, Some((p.clone(), id.clone())));
+    }
+    (None, None)
+}
+
+#[cfg(test)]
+mod startup_model_tests {
+    use super::*;
+
+    fn mk_model(provider: &str, id: &str, name: &str) -> ModelInfo {
+        ModelInfo {
+            provider: provider.into(),
+            id: id.into(),
+            name: Some(name.into()),
+            provider_name: Some(provider.into()),
+            reasoning: true,
+            context_window: Some(200_000),
+            max_input_tokens: None,
+            enabled: Some(true),
+            thinking_levels: vec![],
+            thinking_level_map: Default::default(),
+        }
+    }
+
+    #[test]
+    fn deferred_plugin_model_does_not_latch_random_fallback_and_recovers_when_loaded() {
+        let initial_visible = vec![mk_model("anthropic", "claude-sonnet-4", "Claude Sonnet 4")];
+        let prefs = vec![("agy-link".to_string(), "gemini-4-hydrogen".to_string())];
+
+        // While agy-link plugin is still loading, defer instead of picking anthropic/claude-sonnet-4
+        let (sel1, pending1) = select_or_defer_preferred_model(&initial_visible, &prefs, |_, _| false);
+        assert!(sel1.is_none());
+        assert_eq!(pending1, Some(("agy-link".into(), "gemini-4-hydrogen".into())));
+
+        // Once agy-link loads and pushes its models, resolving the pending preference restores it
+        let mut loaded_visible = initial_visible;
+        loaded_visible.push(mk_model("agy-link", "gemini-4-hydrogen", "Gemini 4 Hydrogen"));
+        let pending_list = vec![pending1.unwrap()];
+        let (sel2, pending2) = select_or_defer_preferred_model(&loaded_visible, &pending_list, |_, _| false);
+        assert_eq!(sel2.as_ref().map(|m| m.id.as_str()), Some("gemini-4-hydrogen"));
+        assert!(pending2.is_none());
+    }
+
+    #[test]
+    fn explicitly_blocked_preferred_model_skips_to_next_candidate() {
+        let visible = vec![mk_model("openai", "gpt-5", "GPT-5")];
+        let prefs = vec![
+            ("agy-link".to_string(), "gemini-4-hydrogen".to_string()),
+            ("openai".to_string(), "gpt-5".to_string()),
+        ];
+        let (sel, pending) = select_or_defer_preferred_model(&visible, &prefs, |p, _| p == "agy-link");
+        assert_eq!(sel.as_ref().map(|m| m.id.as_str()), Some("gpt-5"));
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn saved_thinking_level_prefers_model_then_last_then_global_then_medium() {
+        let mut prefs = crate::app_settings::ChatSettings::default();
+        assert_eq!(saved_thinking_level_from_prefs(&prefs, Some(("agy-link", "gemini-4-hydrogen")), None), ThinkingLevel::Medium);
+        assert_eq!(saved_thinking_level_from_prefs(&prefs, Some(("agy-link", "gemini-4-hydrogen")), Some(ThinkingLevel::Low)), ThinkingLevel::Low);
+
+        prefs.last_thinking_level = Some("high".to_string());
+        assert_eq!(saved_thinking_level_from_prefs(&prefs, Some(("agy-link", "gemini-4-hydrogen")), Some(ThinkingLevel::Low)), ThinkingLevel::High);
+
+        prefs.model_thinking_levels.insert("agy-link:gemini-4-hydrogen".to_string(), "xhigh".to_string());
+        assert_eq!(saved_thinking_level_from_prefs(&prefs, Some(("agy-link", "gemini-4-hydrogen")), Some(ThinkingLevel::Low)), ThinkingLevel::XHigh);
+        assert_eq!(saved_thinking_level_from_prefs(&prefs, Some(("openai", "gpt-5")), Some(ThinkingLevel::Low)), ThinkingLevel::High);
+
+        // Session-level override beats both model preference and stale JSONL thinking
+        let (tl_model, auth_model) = resolve_thinking_for_session(
+            &prefs,
+            Some("sess-a"),
+            Some(("agy-link", "gemini-4-hydrogen")),
+            Some(ThinkingLevel::Medium),
+            None,
+        );
+        assert_eq!(tl_model, ThinkingLevel::XHigh);
+        assert!(auth_model);
+
+        prefs.session_thinking_levels.insert("sess-a".to_string(), "low".to_string());
+        let (tl_sess, auth_sess) = resolve_thinking_for_session(
+            &prefs,
+            Some("sess-a"),
+            Some(("agy-link", "gemini-4-hydrogen")),
+            Some(ThinkingLevel::Medium),
+            None,
+        );
+        assert_eq!(tl_sess, ThinkingLevel::Low);
+        assert!(auth_sess);
     }
 }
 

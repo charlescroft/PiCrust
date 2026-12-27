@@ -3,7 +3,7 @@ use crate::client::session_controller::format_compact_relative_time;
 use crate::client::types::{ArtifactKind, ArtifactRecord};
 use crate::i18n::{AppLocale, format_commas, tr};
 use gpui_kit::component::button::Button;
-use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle};
+use gpui_kit::component::empty::{Empty, EmptyHeader, EmptyMedia, EmptyTitle};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tag::Tag;
@@ -175,24 +175,17 @@ pub fn render_artifacts_page(
 
     if filtered_artifacts.is_empty() {
         let is_search_or_filter = !search_query.is_empty() || (!type_filter.is_empty() && type_filter != "all");
-        let (empty_title, empty_desc) = if is_search_or_filter {
-            (
-                tr(locale, "page.noMatchingArtifacts"),
-                tr(locale, "page.noMatchingArtifactsDesc"),
-            )
+        let empty_title = if is_search_or_filter {
+            tr(locale, "page.noMatchingArtifacts")
         } else {
-            (
-                tr(locale, "page.noArtifacts"),
-                tr(locale, "page.noArtifactsDesc"),
-            )
+            tr(locale, "page.noArtifacts")
         };
         inner = inner.child(
             div().flex_1().flex().items_center().justify_center().child(
                 Empty::new().header(
                     EmptyHeader::new()
                         .media(EmptyMedia::new().child(Icon::new(IconName::Frame)))
-                        .title(EmptyTitle::new().child(empty_title))
-                        .description(EmptyDescription::new().child(empty_desc)),
+                        .title(EmptyTitle::new().child(empty_title)),
                 ),
             ),
         );

@@ -7,6 +7,26 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(Value::as_str)
+}
+
+fn jstr_any<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| jstr(v, k))
+}
+
+fn jnonempty(v: &Value, k: &str) -> Option<String> {
+    jstr(v, k).filter(|s| !s.trim().is_empty()).map(String::from)
+}
+
+fn payload_arr<'a>(payload: &'a Value, key: &str) -> Option<&'a [Value]> {
+    payload
+        .get(key)
+        .or_else(|| payload.get("context")?.get(key))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+}
+
 pub fn current_local_hhmm() -> SharedString {
     SharedString::from(Local::now().format("%H:%M").to_string())
 }
@@ -28,15 +48,20 @@ pub fn format_compact_relative_time(raw: Option<&str>) -> SharedString {
     };
     let age_ms = (Local::now().timestamp_millis() - ts_ms).max(0);
     let minutes = age_ms / 60_000;
-    if minutes < 1 { return SharedString::from("now"); }
-    if minutes < 60 { return SharedString::from(format!("{minutes}m")); }
-    let hours = age_ms / 3_600_000;
-    if hours < 24 { return SharedString::from(format!("{hours}h")); }
-    let days = age_ms / 86_400_000;
-    if days < 7 { return SharedString::from(format!("{days}d")); }
-    if days < 30 { return SharedString::from(format!("{}w", days / 7)); }
-    if days < 365 { return SharedString::from(format!("{}mo", (days / 30).max(1))); }
-    SharedString::from(format!("{}y", days / 365))
+    let label = if minutes < 1 {
+        "now".to_string()
+    } else if minutes < 60 {
+        format!("{minutes}m")
+    } else if age_ms / 3_600_000 < 24 {
+        format!("{}h", age_ms / 3_600_000)
+    } else {
+        let days = age_ms / 86_400_000;
+        if days < 7 { format!("{days}d") }
+        else if days < 30 { format!("{}w", days / 7) }
+        else if days < 365 { format!("{}mo", (days / 30).max(1)) }
+        else { format!("{}y", days / 365) }
+    };
+    SharedString::from(label)
 }
 
 fn parse_timestamp_millis(val: Option<&Value>) -> Option<i64> {
@@ -51,10 +76,8 @@ fn parse_timestamp_millis(val: Option<&Value>) -> Option<i64> {
 }
 
 pub fn format_timestamp_value(val: Option<&Value>) -> String {
-    if let Some(ms) = parse_timestamp_millis(val) {
-        if let Some(dt) = DateTime::from_timestamp_millis(ms) {
-            return dt.with_timezone(&Local).format("%H:%M").to_string();
-        }
+    if let Some(dt) = parse_timestamp_millis(val).and_then(DateTime::from_timestamp_millis) {
+        return dt.with_timezone(&Local).format("%H:%M").to_string();
     }
     val.and_then(Value::as_str).map(str::trim).unwrap_or("").to_string()
 }
@@ -83,22 +106,14 @@ pub struct SessionController {
 impl Default for SessionController {
     fn default() -> Self {
         Self {
-            load_request_id: 0,
-            load_task: None,
-            sse_task: None,
-            send_in_flight: false,
-            next_local_msg_id: 1,
-            next_queue_id: 1,
+            load_request_id: 0, load_task: None, sse_task: None,
+            send_in_flight: false, next_local_msg_id: 1, next_queue_id: 1,
         }
     }
 }
 
 impl SessionController {
-    pub fn next_load_id(&mut self) -> u64 {
-        self.load_request_id += 1;
-        self.load_task = None;
-        self.load_request_id
-    }
+    pub fn next_load_id(&mut self) -> u64 { self.load_request_id += 1; self.load_task = None; self.load_request_id }
     pub fn alloc_msg_id(&mut self) -> u64 { let id = self.next_local_msg_id; self.next_local_msg_id += 1; id }
     pub fn alloc_queue_id(&mut self) -> u64 { let id = self.next_queue_id; self.next_queue_id += 1; id }
     pub fn stop_sse(&mut self) { self.sse_task = None; }
@@ -121,13 +136,11 @@ impl SessionTreeIndex {
     pub fn from_entries(entries: Vec<Value>) -> Self {
         let (mut by_id, mut children_by_parent, mut latest_leaf_id) = (HashMap::new(), HashMap::<Option<String>, Vec<String>>::new(), None);
         for (idx, val) in entries.iter().enumerate() {
-            if matches!(val.get("type").and_then(Value::as_str), Some("session" | "session_info")) {
-                continue;
-            }
-            if let Some(eid) = val.get("id").and_then(Value::as_str) {
+            if matches!(jstr(val, "type"), Some("session" | "session_info")) { continue; }
+            if let Some(eid) = jstr(val, "id") {
                 let id_str = eid.to_string();
                 by_id.insert(id_str.clone(), idx);
-                let parent_id = val.get("parentId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+                let parent_id = jstr(val, "parentId").filter(|s| !s.is_empty()).map(String::from);
                 children_by_parent.entry(parent_id).or_default().push(id_str.clone());
                 latest_leaf_id = Some(id_str);
             }
@@ -135,12 +148,23 @@ impl SessionTreeIndex {
         Self { entries, by_id, children_by_parent, latest_leaf_id }
     }
 
+    fn walk_chain(&self, start_idx: usize) -> Vec<usize> {
+        let (mut chain, mut cur, mut seen) = (Vec::new(), start_idx, HashSet::new());
+        while seen.insert(cur) {
+            chain.push(cur);
+            match jstr(&self.entries[cur], "parentId").and_then(|p| self.by_id.get(p)) {
+                Some(&p_idx) => cur = p_idx,
+                None => break,
+            }
+        }
+        chain.reverse();
+        chain
+    }
+
     pub fn resolve_leaf_from(&self, start_entry_id: &str) -> String {
         let (mut cur, mut visited) = (start_entry_id.to_string(), HashSet::new());
         while visited.insert(cur.clone()) {
-            let Some(last_child) = self.children_by_parent.get(&Some(cur.clone())).and_then(|c| c.last()) else {
-                break;
-            };
+            let Some(last_child) = self.children_by_parent.get(&Some(cur.clone())).and_then(|c| c.last()) else { break; };
             cur = last_child.clone();
         }
         cur
@@ -151,23 +175,14 @@ impl SessionTreeIndex {
         let Some(start_idx) = leaf_id.and_then(|id| self.by_id.get(&id).copied()) else {
             return ((0..self.entries.len()).collect(), Vec::new());
         };
-        let (mut chain, mut cur_idx, mut seen) = (Vec::new(), start_idx, HashSet::new());
-        while seen.insert(cur_idx) {
-            chain.push(cur_idx);
-            match self.entries[cur_idx].get("parentId").and_then(Value::as_str).and_then(|p| self.by_id.get(p)) {
-                Some(&p_idx) => cur_idx = p_idx,
-                None => break,
-            }
-        }
-        chain.reverse();
-
+        let chain = self.walk_chain(start_idx);
         let siblings = chain
             .iter()
             .rev()
             .find_map(|&idx| {
                 let val = &self.entries[idx];
-                let eid = val.get("id").and_then(Value::as_str)?;
-                let parent_key = val.get("parentId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+                let eid = jstr(val, "id")?;
+                let parent_key = jstr(val, "parentId").filter(|s| !s.is_empty()).map(String::from);
                 let child_ids = self.children_by_parent.get(&parent_key).filter(|c| c.len() > 1)?;
                 Some(child_ids.iter().enumerate().map(|(i, cid)| BranchSibling {
                     entry_id: cid.clone(),
@@ -193,22 +208,17 @@ impl SessionTreeIndex {
         }
     }
 
-    pub fn extract_messages_for_leaf(
-        &self,
-        target_leaf_id: Option<&str>,
-        next_id: &mut u64,
-    ) -> (Vec<ChatMessage>, Vec<BranchSibling>) {
-        if self.entries.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
+    pub fn extract_messages_for_leaf(&self, target_leaf_id: Option<&str>, next_id: &mut u64) -> (Vec<ChatMessage>, Vec<BranchSibling>) {
+        if self.entries.is_empty() { return (Vec::new(), Vec::new()); }
         let (ordered_indices, siblings) = if let Some(tid) = target_leaf_id {
             let resolved_leaf = self.resolve_leaf_from(tid);
             self.build_branch_chain_and_siblings(Some(&resolved_leaf))
         } else {
             let mut last_ts = 0i64;
             let mut indexed: Vec<(i64, usize)> = self.entries.iter().enumerate().map(|(idx, val)| {
-                let ts = parse_timestamp_millis(val.get("timestamp").or_else(|| val.get("message").and_then(|m| m.get("timestamp"))));
-                if let Some(t) = ts { last_ts = t; }
+                if let Some(t) = parse_timestamp_millis(val.get("timestamp").or_else(|| val.get("message").and_then(|m| m.get("timestamp")))) {
+                    last_ts = t;
+                }
                 (last_ts, idx)
             }).collect();
             indexed.sort_by_key(|&(ts, idx)| (ts, idx));
@@ -218,33 +228,28 @@ impl SessionTreeIndex {
         let (mut messages, mut entry_ids, mut current_model) = (Vec::new(), Vec::new(), None::<String>);
         for idx in ordered_indices {
             let val = &self.entries[idx];
-            let eid = || Value::String(val.get("id").and_then(Value::as_str).unwrap_or("").to_string());
+            let eid = || Value::String(jstr(val, "id").unwrap_or("").to_string());
             let ts = || val.get("timestamp").cloned().unwrap_or(Value::Null);
-            match val.get("type").and_then(Value::as_str).unwrap_or("") {
+            match jstr(val, "type").unwrap_or("") {
                 "model_change" => {
-                    if let Some(mid) = val.get("modelId").and_then(Value::as_str) {
-                        current_model = Some(mid.to_string());
-                    }
+                    if let Some(mid) = jstr(val, "modelId") { current_model = Some(mid.to_string()); }
                 }
                 "compaction" => {
                     entry_ids.push(eid());
                     messages.push(serde_json::json!({
-                        "role": "custom",
-                        "customType": "compaction",
-                        "content": val.get("summary").and_then(Value::as_str).unwrap_or(""),
+                        "role": "custom", "customType": "compaction",
+                        "content": jstr(val, "summary").unwrap_or(""),
                         "details": { "tokensBefore": val.get("tokensBefore").and_then(Value::as_u64) },
                         "timestamp": ts(),
                     }));
                 }
                 "branch_summary" => {
-                    let summary = val.get("summary").and_then(Value::as_str).unwrap_or("");
+                    let summary = jstr(val, "summary").unwrap_or("");
                     if !summary.is_empty() {
                         entry_ids.push(eid());
                         messages.push(serde_json::json!({
-                            "role": "custom",
-                            "customType": "branch_summary",
-                            "content": summary,
-                            "timestamp": ts(),
+                            "role": "custom", "customType": "branch_summary",
+                            "content": summary, "timestamp": ts(),
                         }));
                     }
                 }
@@ -252,10 +257,10 @@ impl SessionTreeIndex {
                     if let Some(mut msg) = val.get("message").cloned() {
                         if let Some(obj) = msg.as_object_mut() {
                             if !obj.contains_key("timestamp") {
-                                if let Some(t) = val.get("timestamp").cloned() { obj.insert("timestamp".to_string(), t); }
+                                if let Some(t) = val.get("timestamp").cloned() { obj.insert("timestamp".into(), t); }
                             }
                             if !obj.contains_key("model") {
-                                if let Some(ref m) = current_model { obj.insert("model".to_string(), Value::String(m.clone())); }
+                                if let Some(ref m) = current_model { obj.insert("model".into(), Value::String(m.clone())); }
                             }
                         }
                         entry_ids.push(eid());
@@ -269,11 +274,7 @@ impl SessionTreeIndex {
     }
 }
 
-pub fn parse_session_jsonl_with_siblings(
-    path: &Path,
-    target_leaf_id: Option<&str>,
-    next_id: &mut u64,
-) -> (Vec<ChatMessage>, Vec<BranchSibling>) {
+pub fn parse_session_jsonl_with_siblings(path: &Path, target_leaf_id: Option<&str>, next_id: &mut u64) -> (Vec<ChatMessage>, Vec<BranchSibling>) {
     SessionTreeIndex::from_jsonl_file(path).extract_messages_for_leaf(target_leaf_id, next_id)
 }
 
@@ -289,35 +290,19 @@ fn extract_usage_raw(usage: &Value) -> (u64, u64, u64, u64, f64) {
 
 /// Computes cumulative session stats + current post-compaction context usage from a `.jsonl` file.
 pub fn compute_stats_from_jsonl(path: &Path, context_window: Option<u64>) -> SessionStats {
-    let entries = read_jsonl_values(path);
-    if entries.is_empty() { return SessionStats::default(); }
-
-    let (mut by_id, mut last_node_idx) = (HashMap::new(), None);
-    for (idx, val) in entries.iter().enumerate() {
-        if let Some(eid) = val.get("id").and_then(Value::as_str) {
-            by_id.insert(eid.to_string(), idx);
-            last_node_idx = Some(idx);
-        }
-    }
-    let ordered: Vec<usize> = if let Some(mut cur) = last_node_idx {
-        let (mut chain, mut seen) = (Vec::new(), HashSet::new());
-        while seen.insert(cur) {
-            chain.push(cur);
-            match entries[cur].get("parentId").and_then(Value::as_str).and_then(|p| by_id.get(p)) {
-                Some(&p) => cur = p,
-                None => break,
-            }
-        }
-        chain.reverse();
-        chain
-    } else {
-        (0..entries.len()).collect()
-    };
+    let index = SessionTreeIndex::from_jsonl_file(path);
+    if index.entries.is_empty() { return SessionStats::default(); }
+    let ordered = index
+        .latest_leaf_id
+        .as_deref()
+        .and_then(|id| index.by_id.get(id).copied())
+        .map(|start| index.walk_chain(start))
+        .unwrap_or_else(|| (0..index.entries.len()).collect());
 
     let (mut stats, mut last_ctx) = (SessionStats::default(), None);
     for idx in ordered {
-        let val = &entries[idx];
-        match val.get("type").and_then(Value::as_str).unwrap_or("") {
+        let val = &index.entries[idx];
+        match jstr(val, "type").unwrap_or("") {
             "compaction" => last_ctx = None,
             "message" => {
                 if let Some(msg) = val.get("message") {
@@ -328,9 +313,8 @@ pub fn compute_stats_from_jsonl(path: &Path, context_window: Option<u64>) -> Ses
                         stats.cache_read_tokens += cr;
                         stats.cache_write_tokens += cw;
                         stats.cost_usd += cost;
-                        if msg.get("role").and_then(Value::as_str) == Some("assistant") {
-                            let turn_ctx = inp + out + cr + cw;
-                            if turn_ctx > 0 { last_ctx = Some(turn_ctx); }
+                        if jstr(msg, "role") == Some("assistant") && inp + out + cr + cw > 0 {
+                            last_ctx = Some(inp + out + cr + cw);
                         }
                     }
                 }
@@ -351,12 +335,10 @@ pub fn compute_stats_from_jsonl(path: &Path, context_window: Option<u64>) -> Ses
 }
 
 pub fn compute_context_tokens_from_payload(payload: &Value) -> Option<u64> {
-    let messages = payload.get("messages").or_else(|| payload.get("context")?.get("messages"))?.as_array()?;
     let mut last_ctx = None;
-    for msg in messages {
-        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
-        let custom = msg.get("customType").and_then(Value::as_str).unwrap_or("");
-        if role == "compactionSummary" || (role == "custom" && custom == "compaction") {
+    for msg in payload_arr(payload, "messages")? {
+        let role = jstr(msg, "role").unwrap_or("");
+        if role == "compactionSummary" || (role == "custom" && jstr(msg, "customType") == Some("compaction")) {
             last_ctx = None;
         } else if role == "assistant" {
             if let Some(usage) = msg.get("usage") {
@@ -416,50 +398,50 @@ pub fn prune_failed_turn_from_jsonl(
         .collect();
     if parsed_lines.is_empty() { return None; }
 
-    let find_parent = |id: &str| {
-        parsed_lines.iter().find_map(|(_, val)| {
-            let v = val.as_ref()?;
-            (v.get("id").and_then(Value::as_str) == Some(id))
-                .then(|| v.get("parentId").and_then(Value::as_str).map(str::to_string))
-                .flatten()
-        })
-    };
+    let mut parent_by_id: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut role_by_id: HashMap<&str, &str> = HashMap::new();
+    for (_, val) in &parsed_lines {
+        if let Some(v) = val.as_ref() {
+            if let Some(id) = jstr(v, "id") {
+                parent_by_id.insert(id, jstr(v, "parentId"));
+                if let Some(role) = v.get("message").and_then(|m| jstr(m, "role")) {
+                    role_by_id.insert(id, role);
+                }
+            }
+        }
+    }
 
     let target_assistant_id = failed_assistant_entry_id.map(str::to_string).or_else(|| {
         parsed_lines.iter().rev().find_map(|(_, val)| {
             let v = val.as_ref()?;
             let msg = v.get("message")?;
-            (v.get("type").and_then(Value::as_str) == Some("message")
-                && msg.get("role").and_then(Value::as_str) == Some("assistant")
-                && msg.get("stopReason").and_then(Value::as_str) == Some("error"))
-                .then(|| v.get("id").and_then(Value::as_str).map(str::to_string))
+            (jstr(v, "type") == Some("message")
+                && jstr(msg, "role") == Some("assistant")
+                && jstr(msg, "stopReason") == Some("error"))
+                .then(|| jstr(v, "id").map(str::to_string))
                 .flatten()
         })
     });
 
     let target_user_id = user_entry_id.map(str::to_string).or_else(|| {
-        let pid = find_parent(target_assistant_id.as_deref()?)?;
-        let is_user = parsed_lines.iter().any(|(_, val)| {
-            val.as_ref().is_some_and(|v| {
-                v.get("id").and_then(Value::as_str) == Some(pid.as_str())
-                    && v.get("message").and_then(|m| m.get("role")).and_then(Value::as_str) == Some("user")
-            })
-        });
-        is_user.then_some(pid)
+        let pid = (*parent_by_id.get(target_assistant_id.as_deref()?)?)?;
+        (role_by_id.get(pid) == Some(&"user")).then(|| pid.to_string())
     });
 
-    let rollback_parent_id = target_user_id.as_deref().or(target_assistant_id.as_deref()).and_then(find_parent);
+    let rollback_parent_id = target_user_id
+        .as_deref()
+        .or(target_assistant_id.as_deref())
+        .and_then(|id| parent_by_id.get(id).copied().flatten())
+        .map(str::to_string);
     let mut remove_ids: HashSet<String> = [target_user_id, target_assistant_id].into_iter().flatten().collect();
     if remove_ids.is_empty() { return rollback_parent_id; }
 
     loop {
         let before = remove_ids.len();
-        for (_, val) in &parsed_lines {
-            if let Some(v) = val.as_ref() {
-                if let (Some(id), Some(pid)) = (v.get("id").and_then(Value::as_str), v.get("parentId").and_then(Value::as_str)) {
-                    if !remove_ids.contains(id) && remove_ids.contains(pid) {
-                        remove_ids.insert(id.to_string());
-                    }
+        for (&id, &pid_opt) in &parent_by_id {
+            if let Some(pid) = pid_opt {
+                if !remove_ids.contains(id) && remove_ids.contains(pid) {
+                    remove_ids.insert(id.to_string());
                 }
             }
         }
@@ -469,7 +451,7 @@ pub fn prune_failed_turn_from_jsonl(
     let kept: Vec<&str> = parsed_lines
         .iter()
         .filter_map(|(line, val)| {
-            let removed = val.as_ref().and_then(|v| v.get("id")).and_then(Value::as_str).is_some_and(|id| remove_ids.contains(id));
+            let removed = val.as_ref().and_then(|v| jstr(v, "id")).is_some_and(|id| remove_ids.contains(id));
             (!removed).then_some(line.as_str())
         })
         .collect();
@@ -480,7 +462,7 @@ pub fn prune_failed_turn_from_jsonl(
 }
 
 fn apply_tool_result(out: &mut [ChatMessage], msg: &Value) {
-    let tool_call_id = msg.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+    let tool_call_id = jstr(msg, "toolCallId").unwrap_or("");
     let is_error = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
     let output_text = flatten_content_text(msg.get("content"));
     let details_val = msg.get("details");
@@ -496,17 +478,11 @@ fn apply_tool_result(out: &mut [ChatMessage], msg: &Value) {
     };
     'outer: for prev in out.iter_mut().rev() {
         for tc in prev.tool_calls.iter_mut().rev() {
-            if tc.id.as_ref() == tool_call_id || tool_call_id.is_empty() {
-                update_tc(tc);
-                break;
-            }
+            if tc.id.as_ref() == tool_call_id || tool_call_id.is_empty() { update_tc(tc); break; }
         }
         for step in prev.process_steps.iter_mut().rev() {
             if let ProcessStep::ToolCall(tc) = step {
-                if tc.id.as_ref() == tool_call_id || tool_call_id.is_empty() {
-                    update_tc(tc);
-                    break 'outer;
-                }
+                if tc.id.as_ref() == tool_call_id || tool_call_id.is_empty() { update_tc(tc); break 'outer; }
             }
         }
     }
@@ -520,37 +496,18 @@ fn new_chat_message(
     content: String,
     process_steps: Vec<ProcessStep>,
 ) -> ChatMessage {
-    ChatMessage {
-        id,
-        entry_id,
-        role,
-        model_label: None,
-        timestamp: SharedString::from(timestamp),
-        thinking: SharedString::default(),
-        process_steps,
-        process_message_count: 1,
-        thinking_ms: None,
-        thinking_expanded: false,
-        content,
-        tool_calls: Vec::new(),
-        attachments: Vec::new(),
-        is_streaming: false,
-        turn_duration_ms: None,
-        token_summary: None,
-        turn_usage: None,
-        stop_reason: None,
-        error_message: None,
-    }
+    let mut msg = ChatMessage::simple(id, role, content);
+    msg.entry_id = entry_id;
+    msg.timestamp = SharedString::from(timestamp);
+    msg.process_steps = process_steps;
+    msg
 }
 
 /// Converts a `/api/sessions/[id]` JSON payload into UI-ready `ChatMessage` rows,
 /// merging consecutive assistant steps of the same turn into a single turn with `process_steps`.
 pub fn parse_session_messages(payload: &Value, next_id: &mut u64) -> Vec<ChatMessage> {
-    let Some(items) = payload.get("messages").or_else(|| payload.get("context")?.get("messages")).and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let entry_ids = payload.get("entryIds").or_else(|| payload.get("context")?.get("entryIds")).and_then(Value::as_array).map(Vec::as_slice);
-    parse_session_messages_slice(items, entry_ids, next_id)
+    let Some(items) = payload_arr(payload, "messages") else { return Vec::new(); };
+    parse_session_messages_slice(items, payload_arr(payload, "entryIds"), next_id)
 }
 
 fn parse_session_messages_slice(items: &[Value], entry_ids: Option<&[Value]>, next_id: &mut u64) -> Vec<ChatMessage> {
@@ -558,7 +515,7 @@ fn parse_session_messages_slice(items: &[Value], entry_ids: Option<&[Value]>, ne
     let mut prev_was_implicit_continue = false;
 
     for (idx, msg) in items.iter().enumerate() {
-        let role_str = msg.get("role").and_then(Value::as_str).unwrap_or("assistant");
+        let role_str = jstr(msg, "role").unwrap_or("assistant");
         if role_str == "system" { continue; }
         if role_str == "toolResult" { apply_tool_result(&mut out, msg); continue; }
 
@@ -567,13 +524,12 @@ fn parse_session_messages_slice(items: &[Value], entry_ids: Option<&[Value]>, ne
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(|s| SharedString::from(s.to_string()));
-        let custom_type = msg.get("customType").and_then(Value::as_str).unwrap_or("");
+        let custom_type = jstr(msg, "customType").unwrap_or("");
         let is_compaction = role_str == "compactionSummary" || (role_str == "custom" && custom_type == "compaction");
         let is_branch_summary = role_str == "branchSummary" || (role_str == "custom" && custom_type == "branch_summary");
 
         if is_compaction {
-            let raw_summary = msg.get("summary").and_then(Value::as_str).map(String::from)
-                .unwrap_or_else(|| flatten_content_text(msg.get("content")));
+            let raw_summary = jstr(msg, "summary").map(String::from).unwrap_or_else(|| flatten_content_text(msg.get("content")));
             let tokens_before = msg.get("tokensBefore").and_then(Value::as_u64)
                 .or_else(|| msg.get("details")?.get("tokensBefore")?.as_u64());
             let (summary_markdown, read_files, modified_files) = parse_compaction_summary(&raw_summary);
@@ -581,16 +537,15 @@ fn parse_session_messages_slice(items: &[Value], entry_ids: Option<&[Value]>, ne
 
             let next_continues = items[idx + 1..]
                 .iter()
-                .find(|n| n.get("role").and_then(Value::as_str) != Some("system"))
+                .find(|n| jstr(n, "role") != Some("system"))
                 .is_some_and(|n| {
-                    let nr = n.get("role").and_then(Value::as_str).unwrap_or("");
+                    let nr = jstr(n, "role").unwrap_or("");
                     nr == "assistant" || (nr == "user" && is_hidden_continue_msg(n))
                 });
             if next_continues {
                 if let Some(prev) = out.last_mut().filter(|p| p.role == MessageRole::Assistant) {
                     if !prev.content.trim().is_empty() {
-                        let inter = std::mem::take(&mut prev.content);
-                        prev.process_steps.push(ProcessStep::Thinking(SharedString::from(inter)));
+                        prev.process_steps.push(ProcessStep::Thinking(SharedString::from(std::mem::take(&mut prev.content))));
                     }
                     prev.process_steps.push(ProcessStep::Compaction(step));
                     continue;
@@ -598,14 +553,7 @@ fn parse_session_messages_slice(items: &[Value], entry_ids: Option<&[Value]>, ne
             }
             let id = *next_id;
             *next_id += 1;
-            out.push(new_chat_message(
-                id,
-                entry_id,
-                MessageRole::System,
-                format_timestamp_value(msg.get("timestamp")),
-                raw_summary,
-                vec![ProcessStep::Compaction(step)],
-            ));
+            out.push(new_chat_message(id, entry_id, MessageRole::System, format_timestamp_value(msg.get("timestamp")), raw_summary, vec![ProcessStep::Compaction(step)]));
             continue;
         }
 
@@ -616,35 +564,27 @@ fn parse_session_messages_slice(items: &[Value], entry_ids: Option<&[Value]>, ne
             _ => MessageRole::Assistant,
         };
         if role == MessageRole::User {
-            if is_hidden_continue_msg(msg) {
-                prev_was_implicit_continue = true;
-                continue;
-            }
+            if is_hidden_continue_msg(msg) { prev_was_implicit_continue = true; continue; }
             prev_was_implicit_continue = false;
         }
 
-        let model_label = msg.get("model").or_else(|| msg.get("modelId")).and_then(Value::as_str).map(|s| SharedString::from(s.to_string()));
+        let model_label = jstr_any(msg, &["model", "modelId"]).map(|s| SharedString::from(s.to_string()));
         let timestamp = format_timestamp_value(msg.get("timestamp"));
-        let stop_reason = msg.get("stopReason").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| SharedString::from(s.to_string()));
-        let error_message = msg.get("errorMessage").or_else(|| msg.get("error")).and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty()).map(|s| SharedString::from(s.to_string()));
+        let stop_reason = jstr(msg, "stopReason").filter(|s| !s.is_empty()).map(|s| SharedString::from(s.to_string()));
+        let error_message = jstr_any(msg, &["errorMessage", "error"]).filter(|s| !s.trim().is_empty()).map(|s| SharedString::from(s.to_string()));
         let msg_usage = (role == MessageRole::Assistant).then(|| extract_turn_usage(msg)).flatten();
         let (text, thinking, tool_calls, mut steps) = parse_message_content(msg.get("content"));
         let mut msg_attachments = extract_image_attachments_from_content(msg.get("content"));
 
         if role == MessageRole::Assistant {
             if let Some(prev) = out.last_mut().filter(|p| {
-                p.role == MessageRole::Assistant
-                    && match (&p.model_label, &model_label) { (Some(a), Some(b)) => a == b, _ => true }
+                p.role == MessageRole::Assistant && match (&p.model_label, &model_label) { (Some(a), Some(b)) => a == b, _ => true }
             }) {
                 prev.attachments.append(&mut msg_attachments);
-                let keep_prefix = prev.error_message.is_some()
-                    || prev.stop_reason.as_deref() == Some("error")
-                    || prev_was_implicit_continue;
+                let keep_prefix = prev.error_message.is_some() || prev.stop_reason.as_deref() == Some("error") || prev_was_implicit_continue;
                 prev_was_implicit_continue = false;
                 if !keep_prefix && !prev.content.trim().is_empty() && (!text.trim().is_empty() || !tool_calls.is_empty()) {
-                    let inter = std::mem::take(&mut prev.content);
-                    prev.process_steps.push(ProcessStep::Thinking(SharedString::from(inter)));
+                    prev.process_steps.push(ProcessStep::Thinking(SharedString::from(std::mem::take(&mut prev.content))));
                 }
                 if !thinking.trim().is_empty() {
                     prev.thinking = if prev.thinking.is_empty() {
@@ -700,13 +640,13 @@ pub fn extract_turn_usage(msg: &Value) -> Option<TurnUsage> {
 
 pub fn merge_turn_usage(target: &mut Option<TurnUsage>, add: TurnUsage) {
     match target {
-        Some(existing) => {
-            existing.input_tokens += add.input_tokens;
-            existing.output_tokens += add.output_tokens;
-            existing.cache_read_tokens += add.cache_read_tokens;
-            existing.cache_write_tokens += add.cache_write_tokens;
-            existing.total_tokens += add.total_tokens;
-            existing.cost_usd += add.cost_usd;
+        Some(ex) => {
+            ex.input_tokens += add.input_tokens;
+            ex.output_tokens += add.output_tokens;
+            ex.cache_read_tokens += add.cache_read_tokens;
+            ex.cache_write_tokens += add.cache_write_tokens;
+            ex.total_tokens += add.total_tokens;
+            ex.cost_usd += add.cost_usd;
         }
         None => *target = Some(add),
     }
@@ -740,13 +680,11 @@ pub fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for c in bytes.chunks(3) {
-        let triple = ((c[0] as u32) << 16)
-            | ((c.get(1).copied().unwrap_or(0) as u32) << 8)
-            | (c.get(2).copied().unwrap_or(0) as u32);
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        out.push(if c.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
-        out.push(if c.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+        let t = ((c[0] as u32) << 16) | ((c.get(1).copied().unwrap_or(0) as u32) << 8) | (c.get(2).copied().unwrap_or(0) as u32);
+        out.push(TABLE[((t >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((t >> 12) & 0x3f) as usize] as char);
+        out.push(if c.len() > 1 { TABLE[((t >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { TABLE[(t & 0x3f) as usize] as char } else { '=' });
     }
     out
 }
@@ -766,13 +704,13 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     for c in clean.chunks(4) {
         if c.len() < 2 { return None; }
         let (p2, p3) = (c.get(2).copied().unwrap_or(b'='), c.get(3).copied().unwrap_or(b'='));
-        let triple = ((val(c[0])? as u32) << 18)
+        let t = ((val(c[0])? as u32) << 18)
             | ((val(c[1])? as u32) << 12)
             | ((if p2 == b'=' { 0 } else { val(p2)? as u32 }) << 6)
             | (if p3 == b'=' { 0 } else { val(p3)? as u32 });
-        out.push(((triple >> 16) & 0xff) as u8);
-        if p2 != b'=' { out.push(((triple >> 8) & 0xff) as u8); }
-        if p3 != b'=' { out.push((triple & 0xff) as u8); }
+        out.push(((t >> 16) & 0xff) as u8);
+        if p2 != b'=' { out.push(((t >> 8) & 0xff) as u8); }
+        if p3 != b'=' { out.push((t & 0xff) as u8); }
     }
     Some(out)
 }
@@ -794,39 +732,29 @@ pub fn materialize_image_to_cache(data_b64: &str, mime: &str) -> Option<PathBuf>
 
 pub fn extract_image_attachments_from_content(content: Option<&Value>) -> Vec<AttachmentItem> {
     let Some(arr) = content.and_then(Value::as_array) else { return Vec::new(); };
-    arr.iter()
-        .enumerate()
-        .filter_map(|(idx, block)| {
-            let (b64, mime) = match block.get("type").and_then(Value::as_str).unwrap_or("") {
-                "image" => {
-                    let b64 = block.get("data").and_then(Value::as_str)
-                        .or_else(|| block.get("source")?.get("data")?.as_str())?;
-                    let mime = block.get("mimeType").or_else(|| block.get("mime_type")).and_then(Value::as_str)
-                        .or_else(|| block.get("source")?.get("media_type")?.as_str())
-                        .unwrap_or("image/png");
-                    (b64, mime)
-                }
-                "image_url" => {
-                    let url = block.get("image_url").and_then(|u| u.get("url")).or_else(|| block.get("url")).and_then(Value::as_str)?;
-                    let (meta, b64) = url.strip_prefix("data:")?.split_once(";base64,")?;
-                    (b64, if meta.starts_with("image/") { meta } else { "image/png" })
-                }
-                _ => return None,
-            };
-            let path = materialize_image_to_cache(b64, mime)?;
-            let size_bytes = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
-            let name = path.file_name().and_then(|n| n.to_str())
-                .map(|s| SharedString::from(s.to_string()))
-                .unwrap_or_else(|| SharedString::from(format!("image-{idx}.png")));
-            Some(AttachmentItem {
-                name,
-                mime: SharedString::from(mime.to_string()),
-                size_bytes,
-                local_path: Some(path),
-                base64_data: None,
-            })
-        })
-        .collect()
+    arr.iter().enumerate().filter_map(|(idx, block)| {
+        let (b64, mime) = match jstr(block, "type").unwrap_or("") {
+            "image" => {
+                let b64 = jstr(block, "data").or_else(|| jstr(block.get("source")?, "data"))?;
+                let mime = jstr_any(block, &["mimeType", "mime_type"])
+                    .or_else(|| jstr(block.get("source")?, "media_type"))
+                    .unwrap_or("image/png");
+                (b64, mime)
+            }
+            "image_url" => {
+                let url = block.get("image_url").and_then(|u| jstr(u, "url")).or_else(|| jstr(block, "url"))?;
+                let (meta, b64) = url.strip_prefix("data:")?.split_once(";base64,")?;
+                (b64, if meta.starts_with("image/") { meta } else { "image/png" })
+            }
+            _ => return None,
+        };
+        let path = materialize_image_to_cache(b64, mime)?;
+        let size_bytes = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+        let name = path.file_name().and_then(|n| n.to_str())
+            .map(|s| SharedString::from(s.to_string()))
+            .unwrap_or_else(|| SharedString::from(format!("image-{idx}.png")));
+        Some(AttachmentItem { name, mime: SharedString::from(mime.to_string()), size_bytes, local_path: Some(path), base64_data: None })
+    }).collect()
 }
 
 pub fn parse_message_content(content: Option<&Value>) -> (String, String, Vec<ToolCallItem>, Vec<ProcessStep>) {
@@ -836,23 +764,23 @@ pub fn parse_message_content(content: Option<&Value>) -> (String, String, Vec<To
 
     let (mut text, mut thinking, mut tools, mut steps) = (String::new(), String::new(), Vec::new(), Vec::new());
     for block in arr {
-        match block.get("type").and_then(Value::as_str).unwrap_or("") {
+        match jstr(block, "type").unwrap_or("") {
             "text" => {
-                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                if let Some(t) = jstr(block, "text") {
                     if !text.is_empty() { text.push('\n'); }
                     text.push_str(t);
                 }
             }
             "thinking" => {
-                if let Some(t) = block.get("thinking").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(t) = jstr(block, "thinking").map(str::trim).filter(|s| !s.is_empty()) {
                     if !thinking.is_empty() { thinking.push('\n'); }
                     thinking.push_str(t);
                     steps.push(ProcessStep::Thinking(SharedString::from(t.to_string())));
                 }
             }
             "toolCall" | "tool_use" => {
-                let id = block.get("toolCallId").or_else(|| block.get("id")).and_then(Value::as_str).unwrap_or("");
-                let name = block.get("toolName").or_else(|| block.get("name")).and_then(Value::as_str).unwrap_or("tool");
+                let id = jstr_any(block, &["toolCallId", "id"]).unwrap_or("");
+                let name = jstr_any(block, &["toolName", "name"]).unwrap_or("tool");
                 let args_val = block.get("input").or_else(|| block.get("arguments"));
                 let tc = ToolCallItem {
                     id: SharedString::from(id.to_string()),
@@ -860,10 +788,7 @@ pub fn parse_message_content(content: Option<&Value>) -> (String, String, Vec<To
                     arguments: flatten_tool_args(args_val),
                     output: SharedString::default(),
                     diff_patch: build_diff_from_tool(name, args_val, None),
-                    subagent_session_id: None,
-                    is_running: false,
-                    is_error: false,
-                    expanded: false,
+                    subagent_session_id: None, is_running: false, is_error: false, expanded: false,
                 };
                 steps.push(ProcessStep::ToolCall(tc.clone()));
                 tools.push(tc);
@@ -877,10 +802,7 @@ pub fn parse_message_content(content: Option<&Value>) -> (String, String, Vec<To
 pub fn flatten_tool_args(args: Option<&Value>) -> Vec<(SharedString, SharedString)> {
     let Some(obj) = args.and_then(Value::as_object) else { return Vec::new(); };
     obj.iter()
-        .map(|(k, v)| {
-            let val = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
-            (SharedString::from(k.clone()), SharedString::from(val))
-        })
+        .map(|(k, v)| (SharedString::from(k.clone()), SharedString::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))))
         .collect()
 }
 
@@ -893,8 +815,8 @@ fn split_lines_exact(text: &str) -> Vec<&str> {
 
 pub fn build_diff_from_tool(name: &str, args: Option<&Value>, details: Option<&Value>) -> Option<SharedString> {
     if name != "edit" { return None; }
-    let path = args.and_then(|a| a.get("path").or_else(|| a.get("file_path"))).and_then(Value::as_str).unwrap_or("file");
-    if let Some(patch) = details.and_then(|d| d.get("patch").or_else(|| d.get("diff"))).and_then(Value::as_str).filter(|p| !p.trim().is_empty()) {
+    let path = args.and_then(|a| jstr_any(a, &["path", "file_path"])).unwrap_or("file");
+    if let Some(patch) = details.and_then(|d| jstr_any(d, &["patch", "diff"])).filter(|p| !p.trim().is_empty()) {
         return Some(SharedString::from(if patch.contains("--- ") && patch.contains("+++ ") {
             patch.to_string()
         } else {
@@ -903,9 +825,10 @@ pub fn build_diff_from_tool(name: &str, args: Option<&Value>, details: Option<&V
     }
     let obj = args?.as_object()?;
     fn extract_pair(m: &serde_json::Map<String, Value>) -> Option<(&str, &str)> {
-        let before = m.get("oldText").or_else(|| m.get("old_string"))?.as_str()?;
-        let after = m.get("newText").or_else(|| m.get("new_string"))?.as_str()?;
-        Some((before, after))
+        Some((
+            m.get("oldText").or_else(|| m.get("old_string"))?.as_str()?,
+            m.get("newText").or_else(|| m.get("new_string"))?.as_str()?,
+        ))
     }
     let mut patch = String::new();
     if let Some(arr) = obj.get("edits").and_then(Value::as_array).filter(|a| !a.is_empty()) {
@@ -939,7 +862,7 @@ pub fn flatten_content_text(content: Option<&Value>) -> String {
     let Some(c) = content else { return String::new(); };
     if let Some(s) = c.as_str() { return s.to_string(); }
     if let Some(arr) = c.as_array() {
-        return arr.iter().filter_map(|i| i.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n");
+        return arr.iter().filter_map(|i| jstr(i, "text")).collect::<Vec<_>>().join("\n");
     }
     c.to_string()
 }
@@ -990,22 +913,16 @@ fn strip_outer_fence(body: &str) -> (Option<String>, String) {
     (None, trimmed.to_string())
 }
 
-pub fn parse_agy_link_widget_lines(lines: &[String]) -> Option<crate::client::types::AgyLinkState> {
+pub fn parse_agy_link_widget_lines(lines: &[String]) -> Option<AgyLinkState> {
     serde_json::from_str(lines.iter().find(|l| !l.trim().is_empty())?).ok()
 }
 
-fn nonempty_str(v: &Value, key: &str) -> Option<String> {
-    v.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(String::from)
-}
-
 fn parse_run_info_item(r: &Value, is_bg: bool) -> SubagentRunInfo {
-    let id = if is_bg { nonempty_str(r, "id").unwrap_or_else(|| "bg-task".to_string()) }
-        else { r.get("id").and_then(Value::as_str).unwrap_or("").to_string() };
-    let kind = if is_bg { nonempty_str(r, "kind").unwrap_or_else(|| "background_task".to_string()) }
-        else { r.get("kind").and_then(Value::as_str).unwrap_or("subagent").to_string() };
-    let label = if is_bg { nonempty_str(r, "label").unwrap_or_else(|| id.clone()) }
-        else { r.get("label").and_then(Value::as_str).unwrap_or("subagent").to_string() };
-    let state = nonempty_str(r, "state").unwrap_or_else(|| "running".to_string());
+    let opt = |k: &str| if is_bg { jnonempty(r, k) } else { jstr(r, k).map(String::from) };
+    let id = opt("id").unwrap_or_else(|| if is_bg { "bg-task" } else { "" }.into());
+    let kind = opt("kind").unwrap_or_else(|| if is_bg { "background_task" } else { "subagent" }.into());
+    let label = opt("label").unwrap_or_else(|| if is_bg { id.clone() } else { "subagent".into() });
+    let state = jnonempty(r, "state").unwrap_or_else(|| "running".into());
     let output_tail = r.get("outputTail").and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
         .unwrap_or_default();
@@ -1015,14 +932,14 @@ fn parse_run_info_item(r: &Value, is_bg: bool) -> SubagentRunInfo {
     } else {
         r.get("children").and_then(Value::as_array).map(|arr| {
             arr.iter().map(|c| SubagentChildInfo {
-                id: c.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
-                label: c.get("label").and_then(Value::as_str).unwrap_or("step").to_string(),
-                agent: c.get("agent").and_then(Value::as_str).map(String::from),
-                state: c.get("state").and_then(Value::as_str).unwrap_or("running").to_string(),
-                model: c.get("model").and_then(Value::as_str).map(String::from),
-                current_tool: c.get("activity").and_then(|a| a.get("currentTool")).and_then(Value::as_str).map(String::from),
-                progress_text: c.get("progressText").and_then(Value::as_str).map(String::from),
-                session_id: nonempty_str(c, "sessionId"),
+                id: jstr(c, "id").unwrap_or("").into(),
+                label: jstr(c, "label").unwrap_or("step").into(),
+                agent: jstr(c, "agent").map(String::from),
+                state: jstr(c, "state").unwrap_or("running").into(),
+                model: jstr(c, "model").map(String::from),
+                current_tool: c.get("activity").and_then(|a| jstr(a, "currentTool")).map(String::from),
+                progress_text: jstr(c, "progressText").map(String::from),
+                session_id: jnonempty(c, "sessionId"),
             }).collect()
         }).unwrap_or_default()
     };
@@ -1030,17 +947,16 @@ fn parse_run_info_item(r: &Value, is_bg: bool) -> SubagentRunInfo {
         id, kind, label, state,
         started_at: r.get("startedAt").and_then(Value::as_u64),
         ended_at: r.get("endedAt").and_then(Value::as_u64),
-        model: (!is_bg).then(|| r.get("model").and_then(Value::as_str).map(String::from)).flatten(),
-        thinking: (!is_bg).then(|| r.get("thinking").and_then(Value::as_str).map(String::from)).flatten(),
-        current_tool: activity.and_then(|a| a.get("currentTool")).and_then(Value::as_str).map(String::from),
+        model: (!is_bg).then(|| jstr(r, "model").map(String::from)).flatten(),
+        thinking: (!is_bg).then(|| jstr(r, "thinking").map(String::from)).flatten(),
+        current_tool: activity.and_then(|a| jstr(a, "currentTool")).map(String::from),
         turn_count: activity.and_then(|a| a.get("turnCount")).and_then(Value::as_u64),
         tool_count: activity.and_then(|a| a.get("toolCount")).and_then(Value::as_u64),
-        progress_text: if is_bg { nonempty_str(r, "progressText") } else { r.get("progressText").and_then(Value::as_str).map(String::from) },
-        session_id: nonempty_str(r, "sessionId"),
-        source: if is_bg { nonempty_str(r, "source") } else { r.get("source").and_then(Value::as_str).map(String::from) },
-        log_path: nonempty_str(r, "logPath"),
-        output_tail,
-        children,
+        progress_text: opt("progressText"),
+        session_id: jnonempty(r, "sessionId"),
+        source: opt("source"),
+        log_path: jnonempty(r, "logPath"),
+        output_tail, children,
     }
 }
 
@@ -1068,9 +984,7 @@ pub fn strip_ansi_escapes(input: &str) -> String {
         if c == '\x1b' {
             if matches!(chars.peek(), Some('[')) {
                 chars.next();
-                for inner in chars.by_ref() {
-                    if ('@'..='~').contains(&inner) { break; }
-                }
+                for inner in chars.by_ref() { if ('@'..='~').contains(&inner) { break; } }
             }
         } else {
             out.push(c);
@@ -1080,32 +994,28 @@ pub fn strip_ansi_escapes(input: &str) -> String {
 }
 
 pub fn parse_todo_widget_lines(lines: &[String]) -> Vec<TodoWidgetItem> {
-    lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, raw_line)| {
-            let plain = strip_ansi_escapes(raw_line);
-            let trimmed = plain.trim();
-            if trimmed.is_empty()
-                || ["● Todos", "○ Todos", "● 待办", "○ 待办", "Todos ("].iter().any(|p| trimmed.starts_with(p))
-                || trimmed.contains("to expand")
-                || trimmed.ends_with("collapsed")
-            {
-                return None;
-            }
-            let body = trimmed.trim_start_matches("├─").trim_start_matches("└─").trim_start_matches('│').trim();
-            if body.is_empty() || (body.starts_with('+') && body.contains("more")) { return None; }
-            let done = ["[x]", "[X]", "✓", "✔"].iter().any(|p| body.starts_with(p));
-            let cleaned = body
-                .trim_start_matches("[x]").trim_start_matches("[X]").trim_start_matches("[ ]")
-                .trim_start_matches(['✓', '✔', '◐', '●', '○', '-']).trim();
-            (!cleaned.is_empty()).then(|| TodoWidgetItem {
-                id: SharedString::from(format!("todo-{i}")),
-                content: SharedString::from(cleaned.to_string()),
-                done,
-            })
+    lines.iter().enumerate().filter_map(|(i, raw_line)| {
+        let plain = strip_ansi_escapes(raw_line);
+        let trimmed = plain.trim();
+        if trimmed.is_empty()
+            || ["● Todos", "○ Todos", "● 待办", "○ 待办", "Todos ("].iter().any(|p| trimmed.starts_with(p))
+            || trimmed.contains("to expand")
+            || trimmed.ends_with("collapsed")
+        {
+            return None;
+        }
+        let body = trimmed.trim_start_matches("├─").trim_start_matches("└─").trim_start_matches('│').trim();
+        if body.is_empty() || (body.starts_with('+') && body.contains("more")) { return None; }
+        let done = ["[x]", "[X]", "✓", "✔"].iter().any(|p| body.starts_with(p));
+        let cleaned = body
+            .trim_start_matches("[x]").trim_start_matches("[X]").trim_start_matches("[ ]")
+            .trim_start_matches(['✓', '✔', '◐', '●', '○', '-']).trim();
+        (!cleaned.is_empty()).then(|| TodoWidgetItem {
+            id: SharedString::from(format!("todo-{i}")),
+            content: SharedString::from(cleaned.to_string()),
+            done,
         })
-        .collect()
+    }).collect()
 }
 
 fn value_id_str(v: &Value) -> Option<String> {
@@ -1116,11 +1026,11 @@ pub fn parse_todo_tool_details(details: &Value) -> Option<Vec<TodoWidgetItem>> {
     let tasks = details.get("tasks")?.as_array()?;
     let mut out = Vec::new();
     for t in tasks {
-        let status = t.get("status").and_then(Value::as_str).unwrap_or("pending");
-        let subject = t.get("subject").and_then(Value::as_str).unwrap_or("").trim();
+        let status = jstr(t, "status").unwrap_or("pending");
+        let subject = jstr(t, "subject").unwrap_or("").trim();
         if status == "deleted" || subject.is_empty() { continue; }
         let id = t.get("id").and_then(value_id_str).unwrap_or_else(|| (out.len() + 1).to_string());
-        let label = match (status, t.get("activeForm").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())) {
+        let label = match (status, jstr(t, "activeForm").map(str::trim).filter(|s| !s.is_empty())) {
             ("in_progress", Some(af)) => format!("{subject} ({af})"),
             _ => subject.to_string(),
         };
@@ -1137,22 +1047,22 @@ pub fn apply_optimistic_todo_args(todos: &mut Vec<TodoWidgetItem>, args: &Value)
             done: false,
         });
     };
-    match args.get("action").and_then(Value::as_str).unwrap_or("") {
+    match jstr(args, "action").unwrap_or("") {
         "clear" => todos.clear(),
         "create" => {
             if let Some(arr) = args.get("tasks").and_then(Value::as_array) {
-                for subj in arr.iter().filter_map(|i| i.get("subject").and_then(Value::as_str)) { push_subj(todos, subj); }
-            } else if let Some(subj) = args.get("subject").and_then(Value::as_str) {
+                for subj in arr.iter().filter_map(|i| jstr(i, "subject")) { push_subj(todos, subj); }
+            } else if let Some(subj) = jstr(args, "subject") {
                 push_subj(todos, subj);
             }
         }
         "update" => {
             if let Some(tid) = args.get("id").and_then(value_id_str) {
-                let status = args.get("status").and_then(Value::as_str);
+                let status = jstr(args, "status");
                 if status == Some("deleted") { todos.retain(|t| t.id.as_ref() != tid); return; }
                 if let Some(item) = todos.iter_mut().find(|t| t.id.as_ref() == tid || t.content.as_ref().starts_with(&format!("#{tid} "))) {
                     if let Some(st) = status { item.done = st == "completed"; }
-                    if let Some(subj) = args.get("subject").and_then(Value::as_str) { item.content = SharedString::from(subj.trim().to_string()); }
+                    if let Some(subj) = jstr(args, "subject") { item.content = SharedString::from(subj.trim().to_string()); }
                 }
             }
         }
@@ -1178,15 +1088,11 @@ pub fn apply_todo_tool_output_text(todos: &mut Vec<TodoWidgetItem>, output: &str
             done: status == "completed",
         })
     }).collect();
-    if let Some(list) = parsed_list.filter(|l| !l.is_empty()) {
-        *todos = list;
-        return;
-    }
+    if let Some(list) = parsed_list.filter(|l| !l.is_empty()) { *todos = list; return; }
 
     for l in trimmed.lines().map(str::trim) {
         if let Some((id_str, subj_part)) = l.strip_prefix("Created #").and_then(|r| r.split_once(": ")) {
-            let subj = [" (pending)", " (in_progress)", " (completed)"].iter()
-                .find_map(|sfx| subj_part.strip_suffix(sfx)).unwrap_or(subj_part).trim();
+            let subj = [" (pending)", " (in_progress)", " (completed)"].iter().find_map(|sfx| subj_part.strip_suffix(sfx)).unwrap_or(subj_part).trim();
             let id = id_str.trim();
             if let Some(existing) = todos.iter_mut().find(|t| t.id.as_ref() == id) {
                 existing.content = SharedString::from(subj.to_string());
@@ -1214,24 +1120,24 @@ pub fn apply_todo_tool_output_text(todos: &mut Vec<TodoWidgetItem>, output: &str
 pub fn extract_model_and_thinking_from_jsonl(path: &Path) -> (Option<(String, String)>, Option<ThinkingLevel>) {
     let (mut model, mut thinking) = (None, None);
     for val in read_jsonl_values(path) {
-        match val.get("type").and_then(Value::as_str).unwrap_or("") {
+        match jstr(&val, "type").unwrap_or("") {
             "model_change" => {
-                if let (Some(p), Some(m)) = (val.get("provider").and_then(Value::as_str), val.get("modelId").or_else(|| val.get("model")).and_then(Value::as_str)) {
+                if let (Some(p), Some(m)) = (jstr(&val, "provider"), jstr_any(&val, &["modelId", "model"])) {
                     model = Some((p.to_string(), m.to_string()));
                 }
-                if let Some(tl) = val.get("thinkingLevel").and_then(Value::as_str) { thinking = ThinkingLevel::parse(tl); }
+                if let Some(tl) = jstr(&val, "thinkingLevel") { thinking = ThinkingLevel::parse(tl); }
             }
             "thinking_level_change" => {
-                if let Some(parsed) = val.get("thinkingLevel").or_else(|| val.get("level")).and_then(Value::as_str).and_then(ThinkingLevel::parse) {
+                if let Some(parsed) = jstr_any(&val, &["thinkingLevel", "level"]).and_then(ThinkingLevel::parse) {
                     thinking = Some(parsed);
                 }
             }
             "message" => {
-                if let Some(msg) = val.get("message").filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant")) {
-                    if let (Some(p), Some(m)) = (msg.get("provider").and_then(Value::as_str), msg.get("model").or_else(|| msg.get("modelId")).and_then(Value::as_str)) {
+                if let Some(msg) = val.get("message").filter(|m| jstr(m, "role") == Some("assistant")) {
+                    if let (Some(p), Some(m)) = (jstr(msg, "provider"), jstr_any(msg, &["model", "modelId"])) {
                         model = Some((p.to_string(), m.to_string()));
                     }
-                    if let Some(parsed) = msg.get("thinkingLevel").and_then(Value::as_str).and_then(ThinkingLevel::parse) {
+                    if let Some(parsed) = jstr(msg, "thinkingLevel").and_then(ThinkingLevel::parse) {
                         thinking = Some(parsed);
                     }
                 }
@@ -1249,13 +1155,9 @@ pub fn extract_todos_from_jsonl(path: &Path) -> Vec<TodoWidgetItem> {
         let trimmed = line.trim();
         if !trimmed.contains("todo") { continue; }
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else { continue; };
-        let details = match val.get("type").and_then(Value::as_str).unwrap_or("") {
-            "custom" if val.get("customType").and_then(Value::as_str) == Some("rpiv-todo-state") => {
-                val.get("data").or_else(|| val.get("details"))
-            }
-            "message" => val.get("message")
-                .filter(|m| m.get("role").and_then(Value::as_str) == Some("toolResult"))
-                .and_then(|m| m.get("details")),
+        let details = match jstr(&val, "type").unwrap_or("") {
+            "custom" if jstr(&val, "customType") == Some("rpiv-todo-state") => val.get("data").or_else(|| val.get("details")),
+            "message" => val.get("message").filter(|m| jstr(m, "role") == Some("toolResult")).and_then(|m| m.get("details")),
             _ => None,
         };
         if let Some(parsed) = details.and_then(parse_todo_tool_details) { latest = Some(parsed); }
@@ -1265,34 +1167,28 @@ pub fn extract_todos_from_jsonl(path: &Path) -> Vec<TodoWidgetItem> {
 
 pub fn extract_subagent_session_id(details: Option<&Value>) -> Option<SharedString> {
     let d = details?;
-    let sid = if d.get("kind").and_then(Value::as_str) == Some("pi-web-subagent") {
-        nonempty_str(d, "sessionId")
+    let sid = if jstr(d, "kind") == Some("pi-web-subagent") {
+        jnonempty(d, "sessionId")
     } else {
-        d.get("results").and_then(Value::as_array).and_then(|a| a.first()).and_then(|r| nonempty_str(r, "sessionId"))
+        d.get("results").and_then(Value::as_array).and_then(|a| a.first()).and_then(|r| jnonempty(r, "sessionId"))
     };
     sid.map(SharedString::from)
 }
 
 pub fn extract_todos_from_payload(payload: &Value) -> Option<Vec<TodoWidgetItem>> {
-    let messages = payload.get("messages").or_else(|| payload.get("context")?.get("messages"))?.as_array()?;
     let (mut latest, mut replayed, mut saw_replay, mut todo_call_ids) = (None, Vec::new(), false, HashSet::new());
-
-    for msg in messages {
+    for msg in payload_arr(payload, "messages")? {
         if let Some(parsed) = msg.get("details").or_else(|| msg.get("data")).and_then(parse_todo_tool_details) {
             latest = Some(parsed.clone());
             replayed = parsed;
             saw_replay = true;
         }
-        match msg.get("role").and_then(Value::as_str).unwrap_or("") {
+        match jstr(msg, "role").unwrap_or("") {
             "assistant" => {
                 if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
                     for b in blocks {
-                        let kind = b.get("type").and_then(Value::as_str).unwrap_or("");
-                        let name = b.get("toolName").or_else(|| b.get("name")).and_then(Value::as_str).unwrap_or("");
-                        if matches!(kind, "toolCall" | "tool_use") && name == "todo" {
-                            if let Some(cid) = b.get("toolCallId").or_else(|| b.get("id")).and_then(Value::as_str) {
-                                todo_call_ids.insert(cid.to_string());
-                            }
+                        if matches!(jstr(b, "type"), Some("toolCall" | "tool_use")) && jstr_any(b, &["toolName", "name"]) == Some("todo") {
+                            if let Some(cid) = jstr_any(b, &["toolCallId", "id"]) { todo_call_ids.insert(cid.to_string()); }
                             if let Some(args) = b.get("input").or_else(|| b.get("arguments")) {
                                 apply_optimistic_todo_args(&mut replayed, args);
                                 saw_replay = true;
@@ -1303,9 +1199,7 @@ pub fn extract_todos_from_payload(payload: &Value) -> Option<Vec<TodoWidgetItem>
             }
             "toolResult" | "tool" => {
                 let is_error = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                let tool_name = msg.get("toolName").and_then(Value::as_str).unwrap_or("");
-                let call_id = msg.get("toolCallId").and_then(Value::as_str).unwrap_or("");
-                if !is_error && (tool_name == "todo" || todo_call_ids.contains(call_id)) {
+                if !is_error && (jstr(msg, "toolName") == Some("todo") || todo_call_ids.contains(jstr(msg, "toolCallId").unwrap_or(""))) {
                     let text = flatten_content_text(msg.get("content"));
                     if !text.trim().is_empty() {
                         apply_todo_tool_output_text(&mut replayed, &text);
@@ -1581,7 +1475,7 @@ mod tests {
         assert_eq!(prune_failed_turn_from_jsonl(&path, Some("u2"), Some("a2")).as_deref(), Some("a1"));
         let kept_ids: Vec<String> = std::fs::read_to_string(&path).unwrap().lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .filter_map(|v| v.get("id").and_then(Value::as_str).map(String::from))
+            .filter_map(|v| jstr(&v, "id").map(String::from))
             .collect();
         assert_eq!(kept_ids, vec!["s1", "u1", "a1"]);
         let _ = std::fs::remove_dir_all(&dir);

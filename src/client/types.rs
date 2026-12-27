@@ -1037,6 +1037,10 @@ pub struct AgyLinkSettings {
     pub show_orchestration: bool,
     #[serde(default = "default_agy_schedule_release_seconds")]
     pub schedule_release_seconds: u32,
+    #[serde(default = "default_agy_true")]
+    pub low_quota_cooldown: bool,
+    #[serde(default = "default_agy_true")]
+    pub boot_probe_enabled: bool,
     #[serde(default = "default_agy_transport")]
     pub transport: String,
     #[serde(default)]
@@ -1123,5 +1127,7 @@ mod tests {
         assert!(s.mcp_schema_doctor);
         assert!(s.native_subagents);
         assert_eq!(s.schedule_release_seconds, 10);
+        assert!(s.low_quota_cooldown);
+        assert!(s.boot_probe_enabled);
     }
 }

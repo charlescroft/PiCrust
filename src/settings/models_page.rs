@@ -50,39 +50,63 @@ struct MergedModel {
 }
 
 fn merged_providers(state: &AppState) -> Vec<MergedProvider> {
-    let mut out: Vec<MergedProvider> = state
-        .configured_providers
+    compute_merged_providers(
+        &state.configured_providers,
+        &state.enabled_models_overview,
+        &state.disabled_providers,
+    )
+}
+
+fn is_provider_toggle_on(prov: &MergedProvider, disabled_providers: &HashSet<String>) -> bool {
+    !disabled_providers.contains(&prov.id)
+        && if !prov.models.is_empty() {
+            prov.models.iter().any(|m| m.enabled)
+        } else {
+            prov.enabled_count > 0
+        }
+}
+
+fn compute_merged_providers(
+    configured_providers: &[crate::client::types::ConfiguredProviderInfo],
+    overview: &crate::client::types::EnabledModelsOverview,
+    disabled_providers: &HashSet<String>,
+) -> Vec<MergedProvider> {
+    let all_enabled = overview.all_enabled;
+    let mut out: Vec<MergedProvider> = configured_providers
         .iter()
-        .map(|prov| MergedProvider {
-            id: prov.id.clone(),
-            display_name: prov.display_name.clone(),
-            api: prov.api.clone(),
-            base_url: prov.base_url.clone(),
-            has_config: true,
-            has_api_key: prov.has_api_key,
-            supports_developer_role: prov.supports_developer_role,
-            models: prov
-                .models
-                .iter()
-                .map(|m| MergedModel {
-                    id: m.id.clone(),
-                    name: m.name.clone(),
-                    context_window: m.context_window,
-                    max_input_tokens: m.max_input_tokens,
-                    max_tokens: m.max_tokens,
-                    input: m.input.clone(),
-                    reasoning: m.reasoning,
-                    enabled: true,
-                    from_config: true,
-                    model_ref: format!("{}/{}", prov.id, m.id),
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
+        .map(|prov| {
+            let prov_disabled = disabled_providers.contains(&prov.id);
+            MergedProvider {
+                id: prov.id.clone(),
+                display_name: prov.display_name.clone(),
+                api: prov.api.clone(),
+                base_url: prov.base_url.clone(),
+                has_config: true,
+                has_api_key: prov.has_api_key,
+                supports_developer_role: prov.supports_developer_role,
+                models: prov
+                    .models
+                    .iter()
+                    .map(|m| MergedModel {
+                        id: m.id.clone(),
+                        name: m.name.clone(),
+                        context_window: m.context_window,
+                        max_input_tokens: m.max_input_tokens,
+                        max_tokens: m.max_tokens,
+                        input: m.input.clone(),
+                        reasoning: m.reasoning,
+                        enabled: !prov_disabled && all_enabled,
+                        from_config: true,
+                        model_ref: format!("{}/{}", prov.id, m.id),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }
         })
         .collect();
 
-    for grp in &state.enabled_models_overview.providers {
+    for grp in &overview.providers {
         let target = match out.iter_mut().find(|p| p.id == grp.id) {
             Some(p) => p,
             None => {
@@ -95,13 +119,14 @@ fn merged_providers(state: &AppState) -> Vec<MergedProvider> {
                 out.last_mut().unwrap()
             }
         };
+        let grp_disabled = disabled_providers.contains(&grp.id);
         target.from_catalog = true;
-        target.enabled_count = grp.enabled_count;
+        target.enabled_count = if grp_disabled { 0 } else { grp.enabled_count };
         if target.display_name.is_none() { target.display_name = Some(grp.name.clone()); }
         for m in &grp.models {
             match target.models.iter_mut().find(|x| x.id == m.id) {
                 Some(slot) => {
-                    slot.enabled = m.enabled;
+                    slot.enabled = !grp_disabled && m.enabled;
                     slot.from_catalog = true;
                     slot.model_ref = m.model_ref.clone();
                     if slot.context_window.is_none() { slot.context_window = m.context_window; }
@@ -111,7 +136,7 @@ fn merged_providers(state: &AppState) -> Vec<MergedProvider> {
                     id: m.id.clone(),
                     name: Some(m.name.clone()),
                     context_window: m.context_window,
-                    enabled: m.enabled,
+                    enabled: !grp_disabled && m.enabled,
                     from_catalog: true,
                     model_ref: m.model_ref.clone(),
                     ..Default::default()
@@ -119,9 +144,28 @@ fn merged_providers(state: &AppState) -> Vec<MergedProvider> {
                 None => {}
             }
         }
+        if target.has_config {
+            if grp_disabled || grp.enabled_count == 0 || !all_enabled {
+                for slot in &mut target.models {
+                    if !slot.from_catalog {
+                        slot.enabled = false;
+                    }
+                }
+            }
+            target.enabled_count = if grp_disabled {
+                0
+            } else {
+                target.models.iter().filter(|m| m.enabled).count()
+            };
+        }
     }
 
-    out.retain(|p| p.has_config || p.enabled_count > 0 || p.models.iter().any(|m| m.enabled));
+    out.retain(|p| {
+        p.has_config
+            || p.enabled_count > 0
+            || disabled_providers.contains(&p.id)
+            || p.models.iter().any(|m| m.enabled)
+    });
     out.sort_by(|a, b| a.id.to_lowercase().cmp(&b.id.to_lowercase()));
     out
 }
@@ -151,7 +195,7 @@ fn icon_action_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
     let mut btn = Button::new(id)
-        .ghost().small().h(px(26.)).w(px(26.))
+        .ghost().small().h(px(28.)).w(px(28.))
         .icon(icon).disabled(disabled).tooltip(tooltip).on_click(on_click);
     if danger { btn = btn.text_color(cx.theme().danger); }
     btn
@@ -181,14 +225,19 @@ fn render_provider_header(
 ) -> impl IntoElement {
     let pid = prov.id.clone();
     let title = prov.display_name.clone().filter(|n| !n.is_empty() && n != &pid);
-    let toggle_on = prov.enabled_count > 0 || prov.models.iter().any(|m| m.enabled && m.from_config);
+    let (is_toggling, toggle_on) = {
+        let s = app.read(cx);
+        (
+            s.is_async_op_pending(&format!("provider:enable:{pid}")),
+            is_provider_toggle_on(prov, &s.disabled_providers),
+        )
+    };
     let meta_summary = match (&prov.api, &prov.base_url) {
         (Some(api), Some(url)) => format!("{api} · {url}"),
         (Some(api), None) => api.clone(),
         (None, Some(url)) => url.clone(),
         (None, None) => String::new(),
     };
-    let is_toggling = app.read(cx).is_async_op_pending(&format!("provider:enable:{pid}"));
     let (app_toggle, app_enable, app_edit, app_del) = (app.clone(), app.clone(), app.clone(), app.clone());
     let (pid_toggle, pid_enable, pid_edit, pid_del) = (pid.clone(), pid.clone(), pid.clone(), pid.clone());
 
@@ -219,7 +268,7 @@ fn render_provider_header(
                 .flex_shrink_0().items_center().gap_1p5()
                 .when(is_toggling, |el| el.child(loading_spinner()))
                 .child(
-                    Switch::new(("cfg-prov-enable", pidx)).checked(toggle_on).disabled(is_prov_deleting || is_toggling)
+                    Switch::new(SharedString::from(format!("cfg-prov-enable:{pid_enable}"))).checked(toggle_on).disabled(is_prov_deleting || is_toggling)
                         .on_click(move |checked: &bool, _, cx| {
                             let (next, prov) = (*checked, pid_enable.clone());
                             app_enable.update(cx, |s, cx| s.set_provider_enabled(prov, next, cx));
@@ -281,7 +330,7 @@ fn render_model_row(
                 .flex_shrink_0().items_center().gap_1p5()
                 .when(is_toggling, |el| el.child(loading_spinner()))
                 .child(
-                    Switch::new(("cfg-model-enable", key_idx)).checked(m.enabled).disabled(is_deleting || is_toggling)
+                    Switch::new(SharedString::from(format!("cfg-model-enable:{pid}:{}", m.id))).checked(m.enabled).disabled(is_deleting || is_toggling)
                         .on_click(move |checked: &bool, _, cx| {
                             let (next, r) = (*checked, r_key.clone());
                             app_en.update(cx, |s, cx| s.set_model_enabled(r, next, cx));
@@ -459,4 +508,136 @@ pub fn models_setting_page(app_state: Entity<AppState>, locale: AppLocale, cx: &
         .icon(IconName::Cpu)
         .group(catalog_group)
         .group(configured_group)
+}
+
+#[cfg(test)]
+mod provider_toggle_tests {
+    use super::*;
+    use crate::client::types::{
+        ConfiguredModelInfo, ConfiguredProviderInfo, EnabledModelItem, EnabledModelsOverview,
+        EnabledProviderGroup,
+    };
+
+    fn sample_cfg_provider(id: &str, model_id: &str) -> ConfiguredProviderInfo {
+        ConfiguredProviderInfo {
+            id: id.into(),
+            display_name: Some(id.into()),
+            api: Some("openai-completions".into()),
+            base_url: Some("https://example.invalid/v1".into()),
+            has_api_key: false,
+            supports_developer_role: None,
+            models: vec![ConfiguredModelInfo {
+                id: model_id.into(),
+                name: Some(model_id.into()),
+                context_window: Some(128_000),
+                max_input_tokens: None,
+                max_tokens: None,
+                input: vec!["text".into()],
+                reasoning: false,
+                reasoning_declared: false,
+                thinking_level_map: Default::default(),
+            }],
+        }
+    }
+
+    #[test]
+    fn disabled_config_provider_stays_off_without_catalog_entry() {
+        let cfg = vec![sample_cfg_provider("custom-local", "local-llm")];
+        let overview = EnabledModelsOverview { all_enabled: true, ..Default::default() };
+        let disabled: HashSet<String> = ["custom-local".to_string()].into_iter().collect();
+        let merged = compute_merged_providers(&cfg, &overview, &disabled);
+        assert_eq!(merged.len(), 1);
+        assert!(!is_provider_toggle_on(&merged[0], &disabled));
+        assert!(!merged[0].models[0].enabled);
+    }
+
+    #[test]
+    fn disabled_catalog_provider_with_unmatched_config_model_stays_off() {
+        let cfg = vec![sample_cfg_provider("deepseek", "unlisted-custom")];
+        let overview = EnabledModelsOverview {
+            all_enabled: false,
+            providers: vec![EnabledProviderGroup {
+                id: "deepseek".into(),
+                name: "DeepSeek".into(),
+                kind: "custom".into(),
+                enabled_count: 0,
+                models: vec![EnabledModelItem {
+                    id: "deepseek-chat".into(),
+                    name: "DeepSeek Chat".into(),
+                    model_ref: "deepseek/deepseek-chat".into(),
+                    enabled: false,
+                    context_window: Some(128_000),
+                }],
+            }],
+            ..Default::default()
+        };
+        let disabled = HashSet::new();
+        let merged = compute_merged_providers(&cfg, &overview, &disabled);
+        assert_eq!(merged.len(), 1);
+        assert!(!is_provider_toggle_on(&merged[0], &disabled));
+        assert!(!merged[0].models[0].enabled);
+    }
+
+    #[test]
+    fn config_provider_with_only_hidden_builtin_catalog_models_enabled_stays_off() {
+        let cfg = vec![sample_cfg_provider("openrouter", "my/custom:free")];
+        let overview = EnabledModelsOverview {
+            all_enabled: false,
+            providers: vec![EnabledProviderGroup {
+                id: "openrouter".into(),
+                name: "OpenRouter".into(),
+                kind: "builtin".into(),
+                enabled_count: 383,
+                models: vec![
+                    EnabledModelItem {
+                        id: "my/custom:free".into(),
+                        name: "My Custom".into(),
+                        model_ref: "openrouter/my/custom:free".into(),
+                        enabled: false,
+                        context_window: Some(128_000),
+                    },
+                    EnabledModelItem {
+                        id: "builtin/other".into(),
+                        name: "Builtin Other".into(),
+                        model_ref: "openrouter/builtin/other".into(),
+                        enabled: true,
+                        context_window: Some(128_000),
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let disabled = HashSet::new();
+        let merged = compute_merged_providers(&cfg, &overview, &disabled);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].enabled_count, 0);
+        assert!(!is_provider_toggle_on(&merged[0], &disabled));
+    }
+
+    #[test]
+    fn disabled_plugin_provider_remains_visible_and_off_in_settings() {
+        let overview = EnabledModelsOverview {
+            all_enabled: false,
+            providers: vec![EnabledProviderGroup {
+                id: "agy-link".into(),
+                name: "Antigravity".into(),
+                kind: "builtin".into(),
+                enabled_count: 2,
+                models: vec![EnabledModelItem {
+                    id: "gemini-4-neon".into(),
+                    name: "Gemini 4 Neon".into(),
+                    model_ref: "agy-link/gemini-4-neon".into(),
+                    enabled: true,
+                    context_window: Some(200_000),
+                }],
+            }],
+            ..Default::default()
+        };
+        let disabled: HashSet<String> = ["agy-link".to_string()].into_iter().collect();
+        let merged = compute_merged_providers(&[], &overview, &disabled);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "agy-link");
+        assert!(!is_provider_toggle_on(&merged[0], &disabled));
+        assert!(!merged[0].models[0].enabled);
+    }
 }

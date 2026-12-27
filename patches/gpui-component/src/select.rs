@@ -551,7 +551,11 @@ where
             list.delegate_mut().size = self.state.size;
         });
 
-        div().size_full().relative().child(
+        div()
+            .when(self.state.appearance, |this| this.size_full())
+            .when(!self.state.appearance, |this| this.h_full())
+            .relative()
+            .child(
             div()
                 .relative()
                 .on_prepaint({
@@ -591,17 +595,16 @@ where
                         .child(
                             h_flex()
                                 .id("inner")
-                                .w_full()
+                                .when(self.state.appearance, |this| this.w_full().justify_between())
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .items_center()
-                                .justify_between()
                                 .gap_1()
                                 .child(
                                     div()
                                         .id("title")
-                                        .flex_1()
+                                        .when(self.state.appearance, |this| this.flex_1())
                                         .min_w_0()
                                         .overflow_hidden()
                                         .whitespace_nowrap()

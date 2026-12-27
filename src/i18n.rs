@@ -464,6 +464,7 @@ fn lookup(key: &'static str) -> (&'static str, &'static str) {
         "scheduled.field.model" => ("Model", "模型"),
         "scheduled.field.thinking" => ("Thinking", "思考强度"),
         "scheduled.field.timeLimit" => ("Time Limit (minutes)", "单次限时（分钟）"),
+        "scheduled.field.timeLimitMinutes" => ("minutes", "分钟"),
         "scheduled.section.basic" => ("Basic Information", "基础信息"),
         "scheduled.section.execution" => ("Execution Target & Project", "执行位置与项目"),
         "scheduled.section.schedule" => ("Schedule & Time", "运行时间与调度"),
@@ -532,6 +533,7 @@ fn lookup(key: &'static str) -> (&'static str, &'static str) {
         "git.checkedOut" => ("Checked out", "已检出目标"),
         "common.create" => ("Create", "立即创建"),
         "common.cancel" => ("Cancel", "取消"),
+        "common.refresh" => ("Refresh", "刷新"),
         "common.copied" => ("Copied to clipboard", "已复制到剪贴板"),
         "settings.title" => ("Settings", "设置"),
         "settings.general" => ("General", "通用"),
@@ -556,6 +558,8 @@ fn lookup(key: &'static str) -> (&'static str, &'static str) {
         "settings.subagents" => ("Subagents", "子代理"),
         "settings.skills" => ("Skills", "技能"),
         "settings.plugins" => ("Plugins", "插件"),
+        "settings.loadingPlugins" => ("Loading plugins…", "正在加载插件…"),
+        "settings.updating" => ("Updating...", "更新中..."),
         "settings.configFiles" => ("Configuration Files", "配置文件"),
         "settings.openFile" => ("Open", "打开"),
         "settings.browseFile" => ("Browse", "浏览"),
@@ -717,6 +721,14 @@ mod tests {
     fn translates_en_and_zh_cn() {
         assert_eq!(tr(AppLocale::En, "settings.title"), "Settings");
         assert_eq!(tr(AppLocale::ZhCn, "settings.title"), "设置");
+        assert_eq!(tr(AppLocale::En, "common.refresh"), "Refresh");
+        assert_eq!(tr(AppLocale::ZhCn, "common.refresh"), "刷新");
+        assert_eq!(tr(AppLocale::En, "settings.loadingPlugins"), "Loading plugins…");
+        assert_eq!(tr(AppLocale::ZhCn, "settings.loadingPlugins"), "正在加载插件…");
+        assert_eq!(tr(AppLocale::En, "settings.updating"), "Updating...");
+        assert_eq!(tr(AppLocale::ZhCn, "settings.updating"), "更新中...");
+        assert_eq!(tr(AppLocale::En, "scheduled.field.timeLimitMinutes"), "minutes");
+        assert_eq!(tr(AppLocale::ZhCn, "scheduled.field.timeLimitMinutes"), "分钟");
         assert_eq!(AppLocale::from_code("zh-CN"), AppLocale::ZhCn);
         assert_eq!(AppLocale::from_code("en"), AppLocale::En);
     }

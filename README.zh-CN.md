@@ -14,7 +14,7 @@
 [![GPUI](https://img.shields.io/badge/GUI-GPUI%200.9.1-blue.svg?style=flat-square)](https://github.com/zed-industries/zed)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20(Apple%20Silicon%20%2F%20Intel)-black.svg?style=flat-square&logo=apple)](https://apple.com)
 [![Bundle Size](https://img.shields.io/badge/包体大小-~26%20MB-brightgreen.svg?style=flat-square)](#性能对比基准)
-[![License](https://img.shields.io/badge/开源协议-Apache%202.0-blue.svg?style=flat-square)](#开源协议)
+[![License](https://img.shields.io/badge/开源协议-MITNC--1.0-blue.svg?style=flat-square)](#开源协议)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -253,4 +253,4 @@ cargo run --release
 
 ## 开源协议
 
-本项目采用 [Apache License 2.0](LICENSE-APACHE) 开源许可。
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 开源许可。

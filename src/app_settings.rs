@@ -146,7 +146,17 @@ pub struct ChatSettings {
     #[serde(default)]
     pub last_selected_model_id: Option<String>,
     #[serde(default)]
+    pub last_thinking_level: Option<String>,
+    #[serde(default)]
+    pub model_thinking_levels: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub session_models: std::collections::HashMap<String, (String, String)>,
+    #[serde(default)]
+    pub session_thinking_levels: std::collections::HashMap<String, String>,
+    #[serde(default)]
     pub workspace_models: std::collections::HashMap<String, (String, String)>,
+    #[serde(default)]
+    pub disabled_providers: Vec<String>,
 }
 
 impl Default for ChatSettings {
@@ -168,7 +178,12 @@ impl Default for ChatSettings {
             file_link_click_action: default_file_link_click_action(),
             last_selected_provider: None,
             last_selected_model_id: None,
+            last_thinking_level: None,
+            model_thinking_levels: std::collections::HashMap::new(),
+            session_models: std::collections::HashMap::new(),
+            session_thinking_levels: std::collections::HashMap::new(),
             workspace_models: std::collections::HashMap::new(),
+            disabled_providers: Vec::new(),
         }
     }
 }

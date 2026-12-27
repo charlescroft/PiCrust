@@ -90,7 +90,7 @@ fn slider_item(
                 )
                 .child(div().flex_1().child(slider))
                 .child(
-                    Button::new(reset_id).ghost().small().h(px(26.)).w(px(26.))
+                    Button::new(reset_id).ghost().xsmall().h(px(24.)).w(px(24.))
                         .icon(IconName::RotateCw)
                         .disabled(val == default_val)
                         .tooltip(tr(locale, "settings.reset"))
@@ -349,9 +349,9 @@ fn proxy_url_item(locale: AppLocale, app: &Entity<AppState>) -> SettingItem {
             let inp_save = inp.clone();
             h_flex()
                 .items_center().gap_1p5()
-                .child(Input::new(&inp).small().w(px(210.)))
+                .child(Input::new(&inp).h(px(32.)).w(px(210.)))
                 .child(
-                    Button::new("general-proxy-url-save-btn").outline().small().label(tr(locale, "common.save"))
+                    Button::new("general-proxy-url-save-btn").outline().h(px(32.)).label(tr(locale, "common.save"))
                         .on_click(move |_, _, cx| commit_fn(inp_save.read(cx).value().to_string(), cx)),
                 )
         }),

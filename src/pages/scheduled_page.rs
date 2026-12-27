@@ -10,7 +10,7 @@ use gpui_kit::component::badge::Badge;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::date_picker::{DatePicker, DatePickerState};
-use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle};
+use gpui_kit::component::empty::{Empty, EmptyHeader, EmptyMedia, EmptyTitle};
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -516,7 +516,7 @@ impl ScheduledPageView {
                     .children(run.error.as_ref().map(|e| div().text_xs().text_color(cx.theme().danger).child(SharedString::from(e.clone())))),
             )
             .children(run.session_id.clone().map(|sid| {
-                Button::new(("sched-open-run", r_idx)).outline().small().h(px(26.)).label(tr(locale, "scheduled.history.open"))
+                Button::new(("sched-open-run", r_idx)).outline().small().h(px(28.)).label(tr(locale, "scheduled.history.open"))
                     .on_click(move |_, _, cx| {
                         let (client, t_id, r_id) = (app_open.read(cx).client.clone(), tid_seen.clone(), rid_seen.clone());
                         cx.spawn(async move |_| { let _ = client.mark_scheduled_run_seen(&t_id, &r_id).await; }).detach();
@@ -532,8 +532,7 @@ impl ScheduledPageView {
                 Empty::new().header(
                     EmptyHeader::new()
                         .media(EmptyMedia::new().child(Icon::new(IconName::Calendar)))
-                        .title(EmptyTitle::new().child(tr(locale, "page.noScheduled")))
-                        .description(EmptyDescription::new().child(tr(locale, "page.noScheduledDesc"))),
+                        .title(EmptyTitle::new().child(tr(locale, "page.noScheduled"))),
                 ),
             ).into_any_element()
         } else {
@@ -610,7 +609,7 @@ impl ScheduledPageView {
                     )
                     .child(
                         h_flex().flex_shrink_0().items_center().gap_2()
-                            .child(Button::new("sched-detail-run").primary().small().h(px(28.)).disabled(self.busy || is_running).label(tr(locale, "scheduled.runNow"))
+                            .child(Button::new("sched-detail-run").primary().small().h(px(28.)).disabled(self.busy || is_running).loading(self.busy || is_running).label(tr(locale, "scheduled.runNow"))
                                 .on_click(cx.listener(move |this, _, _, cx| this.run_task_now(tid_run.clone(), cx))))
                             .children(show_toggle.then(|| {
                                 Button::new("sched-detail-toggle").outline().small().h(px(28.)).disabled(self.busy)
@@ -862,7 +861,7 @@ impl ScheduledPageView {
                         h_flex().justify_end().gap_2().pt_2()
                             .child(Button::new("sched-cancel-btn").outline().h(px(32.)).w(px(100.)).disabled(self.busy).label(tr(locale, "scheduled.cancel"))
                                 .on_click(cx.listener(move |this, _, _, cx| { this.mode = back_t2.clone(); cx.notify(); })))
-                            .child(Button::new("sched-save-btn").primary().h(px(32.)).w(px(124.)).disabled(self.busy || missing_required)
+                            .child(Button::new("sched-save-btn").primary().h(px(32.)).w(px(124.)).disabled(self.busy || missing_required).loading(self.busy)
                                 .label(tr(locale, if is_edit { "scheduled.save" } else { "scheduled.create" }))
                                 .on_click(cx.listener(|this, _, _, cx| this.submit_editor(cx)))),
                     ),
@@ -880,9 +879,9 @@ impl ScheduledPageView {
                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child(tr(locale, "scheduled.confirmDeleteBody")))
                     .child(
                         h_flex().justify_end().gap_2()
-                            .child(Button::new("sched-del-cancel").ghost().small().h(px(28.)).label(tr(locale, "scheduled.cancel"))
+                            .child(Button::new("sched-del-cancel").outline().h(px(32.)).w(px(100.)).disabled(self.busy).label(tr(locale, "scheduled.cancel"))
                                 .on_click(cx.listener(|this, _, _, cx| { this.confirm_delete_id = None; cx.notify(); })))
-                            .child(Button::new("sched-del-confirm").danger().small().h(px(28.)).label(tr(locale, "scheduled.delete"))
+                            .child(Button::new("sched-del-confirm").danger().h(px(32.)).w(px(124.)).disabled(self.busy).loading(self.busy).label(tr(locale, "scheduled.delete"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let id = del_id.clone();
                                     this.confirm_delete_id = None;

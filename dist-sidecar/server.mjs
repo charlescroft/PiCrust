@@ -59913,6 +59913,7 @@ async function loadModels(cwd) {
     name: m.name,
     provider: m.provider,
     providerName: providerNames.get(m.provider) ?? m.provider,
+    contextWindow: m.contextWindow,
     input: m.input
   }));
   for (const m of visible) {

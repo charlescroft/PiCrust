@@ -81,7 +81,7 @@ struct ModelOptionItem {
 
 impl SelectItem for ModelOptionItem {
     type Value = SharedString;
-    fn title(&self) -> SharedString { SharedString::from(format!("{} ({})", self.display_name, self.provider)) }
+    fn title(&self) -> SharedString { SharedString::from(self.display_name.clone()) }
     fn value(&self) -> &Self::Value { &self.value }
     fn matches(&self, query: &str) -> bool {
         let q = query.to_lowercase();
@@ -147,7 +147,7 @@ pub struct ComposerView {
     textarea: Entity<TextareaState>,
     disabled_bottom_input: Entity<InputState>,
     model_select: Entity<SelectState<ModelGroupDelegate>>,
-    synced_model_keys: Vec<(String, String)>,
+    synced_model_keys: Vec<(String, String, String)>,
     synced_selected_key: Option<(String, String)>,
     synced_send_shortcut: Option<SendShortcut>,
     synced_locale: AppLocale,
@@ -253,7 +253,10 @@ impl ComposerView {
                 .submit_on_enter(initial_shortcut == SendShortcut::Enter)
         });
         let disabled_bottom_input = cx.new(|cx| InputState::new(window, cx));
-        let synced_model_keys: Vec<(String, String)> = initial_visible_models.iter().map(|m| (m.provider.clone(), m.id.clone())).collect();
+        let synced_model_keys: Vec<(String, String, String)> = initial_visible_models
+            .iter()
+            .map(|m| (m.provider.clone(), m.id.clone(), m.name.clone().unwrap_or_else(|| m.id.clone())))
+            .collect();
         let initial_delegate = ModelGroupDelegate::from_models(&initial_visible_models);
         let initial_selected_ix = synced_selected_key.as_ref().and_then(|(p, id)| initial_delegate.position(&SharedString::from(format!("{p}:{id}"))));
         let model_select = cx.new(|cx| SelectState::new(initial_delegate, initial_selected_ix, window, cx).searchable(true));
@@ -607,7 +610,11 @@ impl ComposerView {
             let s = self.app_state.read(cx);
             let visible = s.visible_picker_models();
             let keys_changed = visible.len() != self.synced_model_keys.len()
-                || visible.iter().zip(&self.synced_model_keys).any(|(m, (p, id))| m.provider != *p || m.id != *id);
+                || visible.iter().zip(&self.synced_model_keys).any(|(m, (p, id, name))| {
+                    m.provider != *p
+                        || m.id != *id
+                        || m.name.as_deref().unwrap_or(m.id.as_str()) != name.as_str()
+                });
             let sel_key = s.selected_model.as_ref().map(|m| (m.provider.clone(), m.id.clone()));
             let sel_changed = sel_key != self.synced_selected_key;
             (keys_changed.then_some(visible), keys_changed, sel_key, sel_changed, s.send_shortcut, s.locale)
@@ -618,7 +625,13 @@ impl ComposerView {
             let sel_ix = selected_key.as_ref().and_then(|(p, id)| delegate.position(&SharedString::from(format!("{p}:{id}"))));
             self.synced_selected_key = selected_key;
             if keys_changed {
-                self.synced_model_keys = visible.into_iter().map(|m| (m.provider, m.id)).collect();
+                self.synced_model_keys = visible
+                    .into_iter()
+                    .map(|m| {
+                        let name = m.name.clone().unwrap_or_else(|| m.id.clone());
+                        (m.provider, m.id, name)
+                    })
+                    .collect();
                 self.model_select.update(cx, |sel, cx| {
                     sel.set_items(delegate, window, cx);
                     sel.set_selected_index(sel_ix, window, cx);
@@ -681,7 +694,7 @@ impl ComposerView {
             .child(
                 h_flex().items_center().gap_2()
                     .child(Icon::new(IconName::CircleCheck).xsmall())
-                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("rpiv-todos"))
+                    .child(div().text_xs().font_semibold().text_color(cx.theme().foreground).child("Todo"))
                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{}/{} {}", format_commas(done_count), format_commas(todos.len()), tr(locale, "chat.todosCompleted")))),
             )
             .child(
@@ -970,7 +983,18 @@ impl ComposerView {
                         Button::new("composer-project-chip").ghost().small().h(px(32.)).icon(IconName::Folder).label(project_label).tooltip(tr(locale, "panel.files"))
                             .on_click(move |_, _, cx| app_proj.update(cx, |s, cx| s.open_right_tab(RightPanelTab::Files, cx)))
                     }))
-                    .child(div().w(px(210.)).child(Select::new(&self.model_select).appearance(false).small().h(px(32.)).menu_width(px(320.)).menu_max_h(px(280.))))
+                    .child(div().max_w(px(220.)).min_w_0().child({
+                        let sel = Select::new(&self.model_select).appearance(false).small().h(px(32.)).menu_width(px(320.)).menu_max_h(px(280.));
+                        if state.selected_model.is_none() {
+                            if let Some((_, ref mid)) = state.pending_preferred_model {
+                                sel.placeholder(format!("{mid}…"))
+                            } else {
+                                sel
+                            }
+                        } else {
+                            sel
+                        }
+                    }))
                     .child(self.render_thinking_dropdown(state, locale))
                     .child(self.render_context_dropdown(state, locale, cx)),
             )
@@ -1178,4 +1202,23 @@ fn compute_composer_activity_hint(state: &AppState, locale: AppLocale) -> Option
         return Some(truncate_chars_ellipsis(tr(locale, key), 32));
     }
     Some(truncate_chars_ellipsis(tr(locale, "chat.phaseThinking"), 32))
+}
+
+#[cfg(test)]
+mod model_option_tests {
+    use super::*;
+
+    #[test]
+    fn model_option_title_matches_dropdown_display_name() {
+        let item = ModelOptionItem {
+            provider: "agy-link".to_string(),
+            id: "gemini-4-hydrogen".to_string(),
+            provider_name: "Antigravity".to_string(),
+            display_name: "Gemini 4 Hydrogen".to_string(),
+            value: SharedString::from("agy-link:gemini-4-hydrogen"),
+        };
+        assert_eq!(item.title().as_ref(), "Gemini 4 Hydrogen");
+        assert!(item.matches("agy-link"));
+        assert!(item.matches("hydrogen"));
+    }
 }

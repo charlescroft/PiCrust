@@ -197,8 +197,7 @@ impl ArtifactPanelView {
                 Empty::new().header(
                     EmptyHeader::new()
                         .media(EmptyMedia::new().child(Icon::new(IconName::Frame)))
-                        .title(EmptyTitle::new().child(tr(locale, "panel.noArtifactSelected")))
-                        .description(EmptyDescription::new().child(tr(locale, "panel.noArtifactSelectedDesc"))),
+                        .title(EmptyTitle::new().child(tr(locale, "panel.noArtifactSelected"))),
                 ),
             ).into_any_element();
         };

@@ -115,7 +115,7 @@ impl FileExplorerPanel {
                             .text_xs()
                             .font_medium()
                             .text_color(cx.theme().muted_foreground)
-                            .child(tr(locale, "panel.filesHint")),
+                            .child(tr(locale, "panel.files")),
                     )
                     .child(
                         Button::new("fe-refresh")

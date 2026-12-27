@@ -558,7 +558,7 @@ impl SettingsAddDialogView {
             if row.oauth {
                 let url = oauth_url.clone();
                 actions = actions.child(
-                    Button::new(("picker-oauth", idx)).outline().xsmall().h(px(26.)).label("OAuth").disabled(!sidecar_connected)
+                    Button::new(("picker-oauth", idx)).outline().xsmall().h(px(24.)).label("OAuth").disabled(!sidecar_connected)
                         .tooltip(tr(locale, if sidecar_connected { "settings.oauthLoginHint" } else { "settings.oauthNeedsSidecar" }))
                         .on_click(move |_, _, cx| { cx.stop_propagation(); let _ = open::that(&url); }),
                 );
@@ -599,7 +599,7 @@ impl SettingsAddDialogView {
         let mut col = v_flex().gap_2p5().child(
             h_flex().gap_2().items_end()
                 .child(div().flex_1().child(input_field(tr(locale, "settings.skillSearchQuery"), &self.inputs[0], cx)))
-                .child(Button::new("skill-search-btn").outline().small().h(px(28.)).icon(IconName::Search).disabled(self.busy).label(tr(locale, "settings.search"))
+                .child(Button::new("skill-search-btn").outline().small().h(px(28.)).icon(IconName::Search).disabled(self.busy).loading(self.busy).label(tr(locale, "settings.search"))
                     .on_click(cx.listener(|this, _, _, cx| this.search_skills(cx)))),
         );
         if !self.skill_results.is_empty() {
@@ -647,7 +647,7 @@ impl SettingsAddDialogView {
         v_flex().gap_2p5()
             .child(h_flex().w_full().gap_2().items_center()
                 .child(div().flex_1().child(Input::new(&self.provider_search_input).small()))
-                .child(Button::new("toggle-all-disc-models").ghost().xsmall().h(px(26.))
+                .child(Button::new("toggle-all-disc-models").ghost().xsmall().h(px(24.))
                     .label(tr(locale, if all_checked { "settings.deselectAll" } else { "settings.selectAll" }))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.selected_model_ids.len() == this.discovered_models.len() { this.selected_model_ids.clear(); }
@@ -797,9 +797,9 @@ impl SettingsAddDialogView {
                     .child(body)
                     .children((!is_provider_picker && !is_info_card).then(|| {
                         h_flex().justify_end().gap_2()
-                            .child(Button::new("settings-add-cancel").ghost().small().h(px(28.)).icon(IconName::Close).disabled(self.busy).label(tr(locale, "scheduled.cancel"))
+                            .child(Button::new("settings-add-cancel").outline().h(px(32.)).disabled(self.busy).label(tr(locale, "scheduled.cancel"))
                                 .on_click(cx.listener(|this, _, _, cx| this.close(cx))))
-                            .child(Button::new("settings-add-submit").primary().small().h(px(28.)).icon(IconName::Check).disabled(self.busy).label(submit_label)
+                            .child(Button::new("settings-add-submit").primary().h(px(32.)).disabled(self.busy).loading(self.busy).label(submit_label)
                                 .on_click(cx.listener(move |this, _, _, cx| this.submit(kind_for_submit.clone(), cx))))
                     })),
             )

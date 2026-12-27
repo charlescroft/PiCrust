@@ -483,13 +483,13 @@ impl GitGraphView {
                     .child(Tag::secondary().small().child(format!("{} {}", format_commas(commit_count), tr(locale, "git.commits"))))
                     .child(
                         Button::new("git-graph-fetch-btn").outline().small().h(px(28.))
-                            .icon(if self.is_fetching { IconName::LoaderCircle } else { IconName::ArrowDown })
+                            .icon(IconName::ArrowDown).loading(self.is_fetching)
                             .disabled(self.is_fetching).label(tr(locale, "git.fetch")).tooltip(tr(locale, "git.fetchTooltip"))
                             .on_click(cx.listener(|this, _, _, cx| this.fetch_all(cx))),
                     )
                     .child(
                         Button::new("git-graph-refresh-btn").outline().small().h(px(28.))
-                            .icon(if self.is_loading { IconName::LoaderCircle } else { IconName::RotateCw })
+                            .icon(IconName::RotateCw).loading(self.is_loading)
                             .disabled(self.is_loading).tooltip(tr(locale, "git.refresh"))
                             .on_click(cx.listener(|this, _, _, cx| this.reload_graph(cx))),
                     ),
@@ -697,9 +697,9 @@ impl GitGraphView {
                     .child(Input::new(input).h(px(32.)))
                     .child(
                         h_flex().justify_end().gap_2()
-                            .child(Button::new(cancel_id).outline().small().label(tr(locale, "common.cancel"))
+                            .child(Button::new(cancel_id).outline().h(px(32.)).label(tr(locale, "common.cancel"))
                                 .on_click(cx.listener(|this, _, _, cx| { this.dialog_mode = None; cx.notify(); })))
-                            .child(Button::new(confirm_id).primary().small().label(tr(locale, "common.create"))
+                            .child(Button::new(confirm_id).primary().h(px(32.)).label(tr(locale, "common.create"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if is_branch { this.submit_create_branch(window, cx); } else { this.submit_create_tag(window, cx); }
                                 }))),

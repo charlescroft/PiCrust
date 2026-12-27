@@ -1,14 +1,15 @@
 use std::{
     any::TypeId,
     borrow::Cow,
+    cell::Cell,
     collections::{HashMap, HashSet},
     rc::Rc,
     time::Duration,
 };
 
 use gpui::{
-    Anchor, Animation, AnimationExt, AnyElement, AnyWindowHandle, App, AppContext, ClickEvent,
-    Context, DismissEvent, ElementId, Entity, EventEmitter, FocusHandle, Global,
+    Anchor, Animation, AnimationExt, AnyElement, AnyWindowHandle, App, AppContext, Bounds,
+    ClickEvent, Context, DismissEvent, ElementId, Entity, EventEmitter, FocusHandle, Global,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement, StyleRefinement, Styled, Subscription, SystemNotification,
     SystemNotificationResponse, WeakEntity, Window, WindowId, div, prelude::FluentBuilder, px,
@@ -20,7 +21,8 @@ use gpui_base::{
 };
 
 use crate::{
-    ActiveTheme as _, Edges, Icon, IconName, Sizable as _, StyledExt, TITLE_BAR_HEIGHT,
+    ActiveTheme as _, Edges, ElementExt as _, Icon, IconName, Sizable as _, StyledExt,
+    TITLE_BAR_HEIGHT,
     animation::cubic_bezier,
     button::{Button, ButtonVariants as _},
     styled::toast_shadow,
@@ -696,6 +698,7 @@ impl SystemNotificationRegistry {
 struct AnchorStack {
     state: ToastStackState,
     focus_handle: FocusHandle,
+    bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 /// A list of notifications.
@@ -741,13 +744,24 @@ impl NotificationList {
                 cx.background_executor()
                     .timer(NOTIFICATION_ADVANCE_INTERVAL)
                     .await;
-                let running = view.update_in(cx, |view, window, cx| {
-                    view.advance(window, cx);
-                    view.is_advancing = view.needs_clock();
-                    view.is_advancing
+                let running = cx.update(|window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.advance(window, cx);
+                        view.is_advancing = view.needs_clock();
+                        view.is_advancing
+                    })
                 });
-                if !matches!(running, Ok(true)) {
-                    break;
+                match running {
+                    Ok(Ok(true)) => continue,
+                    Ok(Ok(false)) => break,
+                    Ok(Err(_)) | Err(_) => {
+                        let _ = cx.update(|_, cx| {
+                            let _ = view.update(cx, |view, _| {
+                                view.is_advancing = false;
+                            });
+                        });
+                        break;
+                    }
                 }
             }
         })
@@ -765,10 +779,28 @@ impl NotificationList {
             })
     }
 
+    #[cfg(test)]
     fn is_expanded(&self) -> bool {
         self.stacks
             .iter()
             .any(|(_, stack)| stack.state.is_expanded())
+    }
+
+    fn is_expanded_in(&self, window: &Window, cx: &App) -> bool {
+        self.stacks.iter().any(|(_, stack)| {
+            if stack.focus_handle.contains_focused(window, cx) {
+                return true;
+            }
+            if !stack.state.is_expanded() {
+                return false;
+            }
+            // MouseMoveEvent only fires inside the window, so hover state can
+            // linger after the pointer leaves the stack or the window.
+            stack
+                .bounds
+                .get()
+                .is_none_or(|b| b.contains(&window.mouse_position()))
+        })
     }
 
     /// Group the visible notifications by their effective placement, pairing
@@ -905,9 +937,10 @@ impl NotificationList {
     }
 
     fn advance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paused = self.is_expanded_in(window, cx);
         let changes = self
             .notifications
-            .advance(cx.background_executor().now(), self.is_expanded());
+            .advance(cx.background_executor().now(), paused);
         for id in changes.presented {
             if let Some(note) = self.notifications.get(&id) {
                 note.update(cx, |note, cx| note.complete_enter(cx));
@@ -1038,13 +1071,15 @@ impl Render for NotificationList {
                             } else {
                                 cx.focus_handle().tab_stop(true)
                             },
+                            bounds: Rc::new(Cell::new(None)),
                         },
                     ));
                     self.stacks.len() - 1
                 });
             let stack = &self.stacks[stack_ix].1;
+            let stack_bounds = stack.bounds.clone();
 
-            items
+            let toast_stack = items
                 .into_iter()
                 .fold(
                     ToastStack::new(stack_id, stack.state.clone()),
@@ -1053,6 +1088,9 @@ impl Render for NotificationList {
                 .placement(anchor)
                 .focus_handle(stack.focus_handle.clone())
                 .v_flex()
+                .w_full();
+
+            div()
                 .w(width)
                 .max_h(size.height)
                 .absolute()
@@ -1069,6 +1107,10 @@ impl Render for NotificationList {
                     Anchor::LeftCenter => this.left(margins.left).top_0().bottom_0().my_auto(),
                     Anchor::RightCenter => this.right(margins.right).top_0().bottom_0().my_auto(),
                 })
+                .on_prepaint(move |bounds, _, _| {
+                    stack_bounds.set(Some(bounds));
+                })
+                .child(toast_stack)
         });
 
         div().size_full().children(stacks)

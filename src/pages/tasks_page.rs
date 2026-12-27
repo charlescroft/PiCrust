@@ -3,7 +3,7 @@ use crate::client::types::TaskSnapshot;
 use crate::i18n::{format_commas, tr};
 use gpui_kit::component::badge::Badge;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle};
+use gpui_kit::component::empty::{Empty, EmptyHeader, EmptyMedia, EmptyTitle};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
@@ -50,8 +50,7 @@ pub fn render_tasks_page(
                 Empty::new().header(
                     EmptyHeader::new()
                         .media(EmptyMedia::new().child(Icon::new(IconName::LayoutDashboard)))
-                        .title(EmptyTitle::new().child(tr(locale, "page.noTasks")))
-                        .description(EmptyDescription::new().child(tr(locale, "page.noTasksDesc"))),
+                        .title(EmptyTitle::new().child(tr(locale, "page.noTasks"))),
                 ),
             ),
         );

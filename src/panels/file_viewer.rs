@@ -2,7 +2,7 @@ use crate::app_state::AppState;
 use crate::i18n::{AppLocale, tr};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
-use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle};
+use gpui_kit::component::empty::{Empty, EmptyHeader, EmptyMedia, EmptyTitle};
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -119,10 +119,7 @@ impl FileViewerView {
                     Empty::new().header(
                         EmptyHeader::new()
                             .media(EmptyMedia::new().child(Icon::new(IconName::FileText)))
-                            .title(EmptyTitle::new().child(tr(locale, "panel.noFileSelected")))
-                            .description(EmptyDescription::new().child(
-                                tr(locale, "panel.noFileSelectedDesc"),
-                            )),
+                            .title(EmptyTitle::new().child(tr(locale, "panel.noFileSelected"))),
                     ),
                 )
                 .into_any_element();

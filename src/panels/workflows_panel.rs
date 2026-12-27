@@ -55,6 +55,7 @@ pub struct WorkflowsPanelView {
     editing_existing_path: Option<PathBuf>,
     last_cwd: PathBuf,
     last_locale: AppLocale,
+    confirm_delete_name: Option<String>,
 }
 
 impl WorkflowsPanelView {
@@ -79,6 +80,7 @@ impl WorkflowsPanelView {
             editing_existing_path: None,
             last_cwd,
             last_locale: locale,
+            confirm_delete_name: None,
         };
         this.reload(window, cx);
         this
@@ -254,19 +256,19 @@ impl WorkflowsPanelView {
                                 .child(
                                     h_flex().gap_1()
                                         .child(
-                                            Button::new(("wf-step-up", idx)).ghost().small().h(px(22.)).w(px(22.)).icon(IconName::ArrowUp).disabled(idx == 0)
+                                            Button::new(("wf-step-up", idx)).ghost().xsmall().h(px(24.)).w(px(24.)).icon(IconName::ArrowUp).disabled(idx == 0)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if idx > 0 { this.edit_steps.swap(idx, idx - 1); cx.notify(); }
                                                 })),
                                         )
                                         .child(
-                                            Button::new(("wf-step-dn", idx)).ghost().small().h(px(22.)).w(px(22.)).icon(IconName::ArrowDown).disabled(idx + 1 >= step_count)
+                                            Button::new(("wf-step-dn", idx)).ghost().xsmall().h(px(24.)).w(px(24.)).icon(IconName::ArrowDown).disabled(idx + 1 >= step_count)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if idx + 1 < this.edit_steps.len() { this.edit_steps.swap(idx, idx + 1); cx.notify(); }
                                                 })),
                                         )
                                         .child(
-                                            Button::new(("wf-step-del", idx)).danger().small().h(px(22.)).w(px(22.)).icon(Icon::new(TrashIcon)).disabled(step_count <= 1)
+                                            Button::new(("wf-step-del", idx)).ghost().xsmall().h(px(24.)).w(px(24.)).icon(Icon::new(TrashIcon)).text_color(cx.theme().danger).disabled(step_count <= 1)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if this.edit_steps.len() > 1 { this.edit_steps.remove(idx); cx.notify(); }
                                                 })),
@@ -315,11 +317,11 @@ impl WorkflowsPanelView {
             .child(
                 h_flex().w_full().justify_end().gap_2().pt_2().border_t_1().border_color(cx.theme().border)
                     .child(
-                        Button::new("wf-edit-cancel").outline().small().h(px(28.)).label(tr(locale, "workflows.discard"))
+                        Button::new("wf-edit-cancel").outline().h(px(32.)).label(tr(locale, "workflows.discard"))
                             .on_click(cx.listener(|this, _, _, cx| { this.editing = false; cx.notify(); })),
                     )
                     .child(
-                        Button::new("wf-edit-save").primary().small().h(px(28.)).label(tr(locale, "workflows.save"))
+                        Button::new("wf-edit-save").primary().h(px(32.)).label(tr(locale, "workflows.save"))
                             .on_click(cx.listener(|this, _, window, cx| this.save_edit(window, cx))),
                     ),
             )
@@ -412,23 +414,47 @@ impl Render for WorkflowsPanelView {
                 h_flex().w_full().gap_2().items_center()
                     .child(div().flex_1().min_w_0().child(Select::new(&self.select_state).small().placeholder(tr(locale, "workflows.selectPlaceholder"))))
                     .child(
-                        Button::new("wf-new-btn").outline().small().icon(IconName::Plus).tooltip(tr(locale, "workflows.new"))
+                        Button::new("wf-new-btn").outline().small().h(px(28.)).w(px(28.)).icon(IconName::Plus).tooltip(tr(locale, "workflows.new"))
                             .on_click(cx.listener(|this, _, window, cx| { this.enter_new_mode(window, cx); cx.notify(); })),
                     )
                     .child(
-                        Button::new("wf-edit-btn").outline().small().icon(Icon::new(PencilIcon)).tooltip(tr(locale, "workflows.edit")).disabled(!has_current)
+                        Button::new("wf-edit-btn").outline().small().h(px(28.)).w(px(28.)).icon(Icon::new(PencilIcon)).tooltip(tr(locale, "workflows.edit")).disabled(!has_current)
                             .on_click(cx.listener(|this, _, window, cx| { this.enter_edit_mode(window, cx); cx.notify(); })),
                     )
-                    .child(
-                        Button::new("wf-del-btn").danger().small().icon(Icon::new(TrashIcon)).tooltip(tr(locale, "workflows.delete")).disabled(!has_current)
-                            .on_click(cx.listener(|this, _, window, cx| this.delete_current(window, cx))),
-                    ),
+                    .child({
+                        let armed = self.selected_name.is_some() && self.confirm_delete_name == self.selected_name;
+                        let btn = Button::new("wf-del-btn").small().h(px(28.)).disabled(!has_current);
+                        let btn = if armed {
+                            btn.danger().label(if locale == AppLocale::ZhCn { "确认?" } else { "Sure?" })
+                        } else {
+                            btn.ghost().w(px(28.)).icon(Icon::new(TrashIcon)).text_color(cx.theme().danger).tooltip(tr(locale, "workflows.delete"))
+                        };
+                        btn.on_click(cx.listener(|this, _, window, cx| {
+                            if this.selected_name.is_some() && this.confirm_delete_name == this.selected_name {
+                                this.confirm_delete_name = None;
+                                this.delete_current(window, cx);
+                            } else {
+                                this.confirm_delete_name = this.selected_name.clone();
+                                let armed_for = this.confirm_delete_name.clone();
+                                cx.spawn(async move |weak, cx| {
+                                    smol::Timer::after(std::time::Duration::from_secs(3)).await;
+                                    let _ = weak.update(cx, |this, cx| {
+                                        if this.confirm_delete_name == armed_for {
+                                            this.confirm_delete_name = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }).detach();
+                                cx.notify();
+                            }
+                        }))
+                    }),
             )
             .child(div().id("wf-steps-scroll").flex_1().min_h_0().overflow_y_scroll().child(steps_content))
             .when(has_args, |el| el.child(Input::new(&self.args_input).small()))
             .child(
-                Button::new("wf-run-btn").primary().small().w_full().h(px(30.)).icon(Icon::new(PlayIcon))
-                    .label(tr(locale, "workflows.run")).disabled(!has_current || is_running)
+                Button::new("wf-run-btn").primary().w_full().h(px(32.)).icon(Icon::new(PlayIcon))
+                    .label(tr(locale, "workflows.run")).disabled(!has_current || is_running).loading(is_running)
                     .on_click(cx.listener(|this, _, _, cx| this.run_current(cx))),
             )
             .into_any_element()

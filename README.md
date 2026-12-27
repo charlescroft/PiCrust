@@ -12,7 +12,7 @@
 [![GPUI](https://img.shields.io/badge/GUI-GPUI%200.9.1-blue.svg?style=flat-square)](https://github.com/zed-industries/zed)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20(Apple%20Silicon%20%2F%20Intel)-black.svg?style=flat-square&logo=apple)](https://apple.com)
 [![Bundle Size](https://img.shields.io/badge/Bundle%20Size-~26%20MB-brightgreen.svg?style=flat-square)](#benchmark--performance)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg?style=flat-square)](#license)
+[![License](https://img.shields.io/badge/License-MITNC--1.0-blue.svg?style=flat-square)](#license)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -254,4 +254,4 @@ We welcome contributions! Please follow these guidelines:
 
 ## License
 
-PiCrust is open-sourced under the [Apache License 2.0](LICENSE-APACHE).
+PiCrust is open-sourced under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).

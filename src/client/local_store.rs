@@ -3,7 +3,7 @@
 
 use crate::client::native_index::{pi_sessions_root, scan_local_sessions, user_home};
 use crate::client::types::{
-    McpServerRow, ScheduledRunView, ScheduledTask, SubagentProfileRow, WorktreeInfo,
+    McpServerRow, PluginRow, ScheduledRunView, ScheduledTask, SubagentProfileRow, WorktreeInfo,
 };
 use chrono::Utc;
 use serde_json::{Map, Value, json};
@@ -495,6 +495,13 @@ pub fn update_enabled_models_local(body: &Value) -> Result<Vec<String>, String> 
             "clear" => patterns.clear(),
             _ => {
                 let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                if !enabled && patterns.is_empty() {
+                    if let Some(seed_all) = body.get("seedAll").and_then(Value::as_array) {
+                        for m in seed_all.iter().filter_map(Value::as_str) {
+                            if !patterns.iter().any(|p| p == m) { patterns.push(m.to_string()); }
+                        }
+                    }
+                }
                 if let Some(models) = body.get("models").and_then(Value::as_array) {
                     for m in models.iter().filter_map(Value::as_str) {
                         if enabled {
@@ -949,6 +956,106 @@ pub fn inspect_git_worktrees_local(cwd: &str) -> LocalWorktreeSnapshot {
     LocalWorktreeSnapshot { is_git: true, worktrees }
 }
 
+pub fn read_plugins_local(cwd: Option<&str>) -> Vec<PluginRow> {
+    let mut out = Vec::new();
+    let agent_dir = pi_agent_dir();
+    out.extend(read_plugins_from_settings_file(&global_settings_path(), &agent_dir, "global"));
+    if let Some(c) = cwd.filter(|s| !s.is_empty()) {
+        let project_cfg_dir = Path::new(c).join(".pi");
+        out.extend(read_plugins_from_settings_file(&project_cfg_dir.join("settings.json"), &project_cfg_dir, "project"));
+    }
+    out
+}
+
+fn read_plugins_from_settings_file(settings_path: &Path, base_dir: &Path, scope: &str) -> Vec<PluginRow> {
+    let root = read_json_object_or_empty(settings_path);
+    let Some(packages) = root.get("packages").and_then(Value::as_array) else { return Vec::new(); };
+    packages.iter().filter_map(|entry| parse_local_package_entry(entry, base_dir, scope)).collect()
+}
+
+fn strip_npm_version_spec(spec: &str) -> (&str, Option<&str>) {
+    let start = if spec.starts_with('@') { spec.find('/').map(|i| i + 1).unwrap_or(0) } else { 0 };
+    match spec[start..].rfind('@') {
+        Some(rel) if rel > 0 => (&spec[..start + rel], Some(&spec[start + rel + 1..]).filter(|v| !v.is_empty())),
+        _ => (spec, None),
+    }
+}
+
+fn resolve_local_package_path(source: &str, base_dir: &Path) -> (Option<PathBuf>, Option<String>) {
+    if let Some(npm_spec) = source.strip_prefix("npm:") {
+        let (pkg_name, ver) = strip_npm_version_spec(npm_spec);
+        let dir = base_dir.join("npm").join("node_modules").join(pkg_name);
+        let alt = pi_agent_dir().join("npm").join("node_modules").join(pkg_name);
+        let found = if dir.exists() { Some(dir) } else if alt.exists() { Some(alt) } else { None };
+        return (found, ver.map(String::from));
+    }
+    if let Some(git_rest) = source.strip_prefix("git:") {
+        let no_ref = git_rest.split('@').next().unwrap_or(git_rest);
+        let dir = pi_agent_dir().join("git").join(no_ref);
+        return (dir.exists().then_some(dir), None);
+    }
+    let p = Path::new(source);
+    let candidate = if p.is_absolute() { p.to_path_buf() } else { base_dir.join(p) };
+    (candidate.exists().then_some(candidate), None)
+}
+
+fn read_local_package_manifest(installed: &Path) -> (Option<String>, Option<String>, Option<String>, String) {
+    let pkg_json = if installed.is_dir() {
+        installed.join("package.json")
+    } else {
+        installed.parent().map(|p| p.join("package.json")).unwrap_or_default()
+    };
+    let obj = read_json_object_or_empty(&pkg_json);
+    let name = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+    let version = obj.get("version").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+    let description = obj.get("description").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+    let pi_obj = obj.get("pi").and_then(Value::as_object);
+    let summary = [("extensions", "ext"), ("skills", "skills"), ("prompts", "prompts"), ("themes", "themes")]
+        .into_iter()
+        .filter_map(|(k, lbl)| {
+            let n = pi_obj.and_then(|p| p.get(k)).and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            (n > 0).then(|| format!("{n} {lbl}"))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    (name, version, description, summary)
+}
+
+fn is_disabled_package_entry(entry: &Value) -> bool {
+    let Some(obj) = entry.as_object() else { return false; };
+    ["extensions", "skills", "prompts", "themes"].into_iter().all(|k| {
+        obj.get(k).and_then(Value::as_array).is_some_and(|a| a.is_empty())
+    })
+}
+
+fn parse_local_package_entry(entry: &Value, base_dir: &Path, scope: &str) -> Option<PluginRow> {
+    let source = entry.as_str()
+        .or_else(|| entry.get("source").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let disabled = is_disabled_package_entry(entry);
+    let (installed, cfg_version) = resolve_local_package_path(&source, base_dir);
+    let (manifest_name, manifest_version, description, resource_summary) = installed
+        .as_deref()
+        .map(read_local_package_manifest)
+        .unwrap_or((None, None, None, String::new()));
+    let name = manifest_name.unwrap_or_else(|| source.clone());
+    let version = manifest_version.or(cfg_version).unwrap_or_else(|| "—".to_string());
+    let status = if disabled { "disabled" } else if installed.is_some() { "loaded" } else { "missing" }.to_string();
+    Some(PluginRow {
+        name,
+        source,
+        scope: scope.to_string(),
+        version,
+        description,
+        latest_version: None,
+        enabled: !disabled,
+        status,
+        resource_summary,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -991,5 +1098,38 @@ mod tests {
         assert!(is_temp_chat_folder(&temp_child));
         assert!(!is_temp_chat_folder(&nested_sub));
         assert!(!is_chat_workspace_cwd(&unrelated_project));
+    }
+
+    #[test]
+    fn reads_plugins_from_settings_json_packages() {
+        let tmp_dir = std::env::temp_dir().join(format!("pi-gpui-plugins-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let mod_dir = tmp_dir.join("npm").join("node_modules").join("demo-pkg");
+        fs::create_dir_all(&mod_dir).unwrap();
+        write_json_pretty_atomic(&mod_dir.join("package.json"), &json!({
+            "name": "demo-pkg",
+            "version": "1.2.3",
+            "description": "Demo plugin package",
+            "pi": { "extensions": ["./index.ts"] }
+        })).unwrap();
+        let settings_path = tmp_dir.join("settings.json");
+        write_json_pretty_atomic(&settings_path, &json!({
+            "packages": [
+                "npm:demo-pkg",
+                { "source": "npm:@scope/disabled-pkg@0.5.0", "extensions": [], "skills": [], "prompts": [], "themes": [] }
+            ]
+        })).unwrap();
+
+        let rows = read_plugins_from_settings_file(&settings_path, &tmp_dir, "global");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "demo-pkg");
+        assert_eq!(rows[0].version, "1.2.3");
+        assert!(rows[0].enabled);
+        assert_eq!(rows[0].status, "loaded");
+        assert_eq!(rows[0].resource_summary, "1 ext");
+        assert_eq!(rows[1].version, "0.5.0");
+        assert!(!rows[1].enabled);
+        assert_eq!(rows[1].status, "disabled");
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

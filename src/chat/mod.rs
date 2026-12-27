@@ -970,7 +970,7 @@ impl Render for ChatPanel {
                 s.find_query.clone(),
                 locale,
                 messages_empty,
-                s.selected_model.is_some(),
+                s.selected_model.is_some() || s.pending_preferred_model.is_some(),
                 if s.right_panel_open { s.right_panel_width } else { px(0.) },
                 if s.sidebar_collapsed { px(0.) } else { px(268.) },
                 s.chat_content_width,
@@ -992,16 +992,17 @@ impl Render for ChatPanel {
 
         let body_area = if messages_empty {
             let app_empty = self.app_state.clone();
-            let mut empty = Empty::new().header(
-                EmptyHeader::new()
-                    .media(EmptyMedia::new().child(Icon::new(IconName::Bot)))
-                    .title(EmptyTitle::new().child(tr(locale, if has_selected_model { "chat.emptyTitle" } else { "chat.noModelTitle" })))
-                    .description(EmptyDescription::new().child(tr(locale, if has_selected_model { "chat.emptyDesc" } else { "chat.noModelDesc" }))),
-            );
+            let mut header = EmptyHeader::new()
+                .media(EmptyMedia::new().child(Icon::new(IconName::Bot)))
+                .title(EmptyTitle::new().child(tr(locale, if has_selected_model { "chat.emptyTitle" } else { "chat.noModelTitle" })));
+            if !has_selected_model {
+                header = header.description(EmptyDescription::new().child(tr(locale, "chat.noModelDesc")));
+            }
+            let mut empty = Empty::new().header(header);
             if !has_selected_model {
                 empty = empty.child(
                     Button::new("empty-open-model-settings")
-                        .primary().small().h(px(30.)).icon(IconName::Settings)
+                        .primary().small().h(px(32.)).icon(IconName::Settings)
                         .label(tr(locale, "chat.configureModel"))
                         .on_click(move |_, _, cx| app_empty.update(cx, |s, cx| s.open_model_settings(cx))),
                 );
@@ -1034,8 +1035,9 @@ impl Render for ChatPanel {
                         .w_full().pb_3().flex().justify_center()
                         .child(
                             Button::new("btn-load-earlier-top")
-                                .ghost().small().h(px(26.))
-                                .icon(if is_loading_earlier { IconName::LoaderCircle } else { IconName::RotateCw })
+                                .ghost().small().h(px(28.))
+                                .icon(IconName::RotateCw)
+                                .loading(is_loading_earlier)
                                 .label(tr(locale, "chat.loadEarlier"))
                                 .disabled(is_loading_earlier)
                                 .on_click(move |_, _, cx| app_load.update(cx, |s, cx| s.load_earlier_messages(cx))),
@@ -1106,11 +1108,11 @@ impl Render for ChatPanel {
                 .child(
                     h_flex().items_center().gap_2()
                         .child(Icon::new(crate::icons::ArchiveIcon).xsmall().text_color(cx.theme().muted_foreground))
-                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(tr(locale, "chat.archivedReadonlyBanner"))),
+                        .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child(tr(locale, "sidebar.archived"))),
                 )
                 .children(active_sid.map(|sid| {
                     Button::new("unarchive-active-session")
-                        .outline().small().h(px(26.)).label(tr(locale, "sidebar.unarchiveSession"))
+                        .outline().small().h(px(28.)).label(tr(locale, "sidebar.unarchiveSession"))
                         .on_click(move |_, _, cx| app_unarch.update(cx, |s, cx| s.toggle_archive_session(sid.clone(), cx)))
                 }))
                 .into_any_element()

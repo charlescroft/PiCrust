@@ -26,6 +26,7 @@ pub struct CredentialsModal {
     secret_input: Entity<InputState>,
     auto_discover: bool,
     secret_masked: bool,
+    confirm_delete_name: Option<String>,
 }
 
 impl CredentialsModal {
@@ -50,6 +51,7 @@ impl CredentialsModal {
             secret_input,
             auto_discover: false,
             secret_masked: true,
+            confirm_delete_name: None,
         };
         this.reload(window, cx);
         this
@@ -285,20 +287,45 @@ impl Render for CredentialsModal {
                         h_flex()
                             .w_full().px_4().py_2p5().border_t_1().border_color(cx.theme().border)
                             .items_center().justify_end().gap_2()
-                            .child(
-                                Button::new("cred-delete-btn")
-                                    .danger().small().h(px(28.)).label(tr(locale, "credentials.delete"))
-                                    .disabled(self.selected_name.is_none())
-                                    .on_click(cx.listener(|this, _, window, cx| this.delete_current(window, cx))),
-                            )
+                            .child({
+                                let armed = self.selected_name.is_some() && self.confirm_delete_name == self.selected_name;
+                                let del_label = if armed {
+                                    if locale == crate::i18n::AppLocale::ZhCn { "确认删除?" } else { "Confirm?" }
+                                } else {
+                                    tr(locale, "credentials.delete")
+                                };
+                                let btn = Button::new("cred-delete-btn")
+                                    .h(px(32.)).label(del_label)
+                                    .disabled(self.selected_name.is_none());
+                                let btn = if armed { btn.danger() } else { btn.outline().text_color(cx.theme().danger) };
+                                btn.on_click(cx.listener(|this, _, window, cx| {
+                                    if this.selected_name.is_some() && this.confirm_delete_name == this.selected_name {
+                                        this.confirm_delete_name = None;
+                                        this.delete_current(window, cx);
+                                    } else {
+                                        this.confirm_delete_name = this.selected_name.clone();
+                                        let armed_for = this.confirm_delete_name.clone();
+                                        cx.spawn(async move |weak, cx| {
+                                            smol::Timer::after(std::time::Duration::from_secs(3)).await;
+                                            let _ = weak.update(cx, |this, cx| {
+                                                if this.confirm_delete_name == armed_for {
+                                                    this.confirm_delete_name = None;
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }).detach();
+                                        cx.notify();
+                                    }
+                                }))
+                            })
                             .child(
                                 Button::new("cred-save-btn")
-                                    .outline().small().h(px(28.)).label(tr(locale, "credentials.save"))
+                                    .outline().h(px(32.)).label(tr(locale, "credentials.save"))
                                     .on_click(cx.listener(|this, _, window, cx| this.save_current(window, cx))),
                             )
                             .child(
                                 Button::new("cred-insert-btn")
-                                    .primary().small().h(px(28.)).label(tr(locale, "credentials.insertChat"))
+                                    .primary().h(px(32.)).label(tr(locale, "credentials.insertChat"))
                                     .on_click(cx.listener(|this, _, window, cx| this.insert_into_chat(window, cx))),
                             ),
                     ),

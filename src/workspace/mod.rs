@@ -20,8 +20,8 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled as _, Window, div,
-    px,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use std::time::Duration;
 
@@ -403,47 +403,60 @@ impl Render for WorkspaceView {
             .children(self.new_session_questionnaire.clone())
             .children(self.notes_modal.clone())
             .children(self.credentials_modal.clone())
-            .children(self.app_state.read(cx).toast_message.clone().map(|msg| {
-                let kind = self.app_state.read(cx).toast_kind;
-                let (icon_name, icon_color) = match kind {
-                    crate::app_state::ToastKind::Success => {
-                        (gpui_kit::component::IconName::CircleCheck, cx.theme().success)
-                    }
-                    crate::app_state::ToastKind::Info => {
-                        (gpui_kit::component::IconName::Info, cx.theme().primary)
-                    }
-                    crate::app_state::ToastKind::Warning => {
-                        (gpui_kit::component::IconName::TriangleAlert, cx.theme().warning)
-                    }
-                    crate::app_state::ToastKind::Error => {
-                        (gpui_kit::component::IconName::TriangleAlert, cx.theme().danger)
-                    }
-                };
-                h_flex()
-                    .absolute()
-                    .bottom_10()
-                    .right_4()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().popover)
-                    .shadow_lg()
-                    .child(
-                        gpui_kit::component::Icon::new(icon_name)
-                            .size(px(14.))
-                            .text_color(icon_color),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(msg),
-                    )
-            }))
+            .children({
+                let s = self.app_state.read(cx);
+                let active_toast = s.toast_expires_at
+                    .is_none_or(|exp| std::time::Instant::now() < exp)
+                    .then(|| s.toast_message.clone())
+                    .flatten();
+                active_toast.map(|msg| {
+                    let kind = s.toast_kind;
+                    let (icon_name, icon_color) = match kind {
+                        crate::app_state::ToastKind::Success => {
+                            (gpui_kit::component::IconName::CircleCheck, cx.theme().success)
+                        }
+                        crate::app_state::ToastKind::Info => {
+                            (gpui_kit::component::IconName::Info, cx.theme().primary)
+                        }
+                        crate::app_state::ToastKind::Warning => {
+                            (gpui_kit::component::IconName::TriangleAlert, cx.theme().warning)
+                        }
+                        crate::app_state::ToastKind::Error => {
+                            (gpui_kit::component::IconName::TriangleAlert, cx.theme().danger)
+                        }
+                    };
+                    let app_dismiss = self.app_state.clone();
+                    h_flex()
+                        .id("workspace-toast")
+                        .absolute()
+                        .bottom_10()
+                        .right_4()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().popover)
+                        .shadow_lg()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            app_dismiss.update(cx, |s, cx| s.dismiss_toast(cx));
+                        })
+                        .child(
+                            gpui_kit::component::Icon::new(icon_name)
+                                .size(px(14.))
+                                .text_color(icon_color),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child(msg),
+                        )
+                })
+            })
             .children((self.resizing_right && right_open).then(|| {
                 div()
                     .id("right-panel-resize-overlay")

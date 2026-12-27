@@ -34,6 +34,7 @@ pub struct NotesModal {
     modal_width: f32,
     modal_height: f32,
     resizing: Option<(f32, f32, f32, f32)>,
+    confirm_delete_path: Option<PathBuf>,
 }
 
 impl NotesModal {
@@ -58,6 +59,7 @@ impl NotesModal {
             modal_width: 760.0,
             modal_height: 520.0,
             resizing: None,
+            confirm_delete_path: None,
         };
         this.reload_list(window, cx);
         this
@@ -334,16 +336,41 @@ impl Render for NotesModal {
             .child(
                 h_flex()
                     .gap_2().flex_shrink_0()
-                    .child(
-                        Button::new("notes-delete-btn")
-                            .danger().small().h(px(28.)).label(tr(locale, "notes.delete"))
-                            .disabled(self.selected_path.is_none())
-                            .on_click(cx.listener(|this, _, window, cx| this.delete_current(window, cx))),
-                    )
+                    .child({
+                        let armed = self.selected_path.is_some() && self.confirm_delete_path == self.selected_path;
+                        let del_label = if armed {
+                            if locale == crate::i18n::AppLocale::ZhCn { "确认删除?" } else { "Confirm?" }
+                        } else {
+                            tr(locale, "notes.delete")
+                        };
+                        let btn = Button::new("notes-delete-btn")
+                            .h(px(32.)).label(del_label)
+                            .disabled(self.selected_path.is_none());
+                        let btn = if armed { btn.danger() } else { btn.outline().text_color(cx.theme().danger) };
+                        btn.on_click(cx.listener(|this, _, window, cx| {
+                            if this.selected_path.is_some() && this.confirm_delete_path == this.selected_path {
+                                this.confirm_delete_path = None;
+                                this.delete_current(window, cx);
+                            } else {
+                                this.confirm_delete_path = this.selected_path.clone();
+                                let armed_for = this.confirm_delete_path.clone();
+                                cx.spawn(async move |weak, cx| {
+                                    smol::Timer::after(std::time::Duration::from_secs(3)).await;
+                                    let _ = weak.update(cx, |this, cx| {
+                                        if this.confirm_delete_path == armed_for {
+                                            this.confirm_delete_path = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }).detach();
+                                cx.notify();
+                            }
+                        }))
+                    })
                     .when(self.edit_mode, |el| {
                         el.child(
                             Button::new("notes-save-btn")
-                                .outline().small().h(px(28.)).label(tr(locale, "notes.save"))
+                                .outline().h(px(32.)).label(tr(locale, "notes.save"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.save_current(window, cx);
                                     this.edit_mode = false;
@@ -352,7 +379,7 @@ impl Render for NotesModal {
                     })
                     .child(
                         Button::new("notes-insert-btn")
-                            .primary().small().h(px(28.)).label(tr(locale, "notes.insertRef"))
+                            .primary().h(px(32.)).label(tr(locale, "notes.insertRef"))
                             .disabled(self.selected_path.is_none())
                             .on_click(cx.listener(|this, _, window, cx| this.insert_reference(window, cx))),
                     ),

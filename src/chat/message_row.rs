@@ -453,8 +453,7 @@ fn render_compaction_step_card(
         h_flex().flex_1().min_w_0().items_center().gap_2()
             .child(icon_box_16(if c.is_running { Spinner::new().xsmall().into_any_element() } else { Icon::new(IconName::Minimize).xsmall().into_any_element() }))
             .child(div().text_xs().font_semibold().line_height(px(16.)).text_color(cx.theme().foreground)
-                .child(tr(locale, if c.is_running { "chat.compacting" } else { "chat.compaction" })))
-            .child(div().flex_1().min_w_0().text_xs().line_height(px(16.)).text_color(cx.theme().muted_foreground).truncate().child(tr(locale, "chat.compactionHint"))),
+                .child(tr(locale, if c.is_running { "chat.compacting" } else { "chat.compaction" }))),
         h_flex().flex_shrink_0().items_center().gap_1p5()
             .children(c.tokens_before.map(|t| Tag::secondary().small().child(SharedString::from(format!("{} tok", format_tokens_km(t))))))
             .child(icon_box_16(chevron_icon(is_open, false).into_any_element())),
@@ -707,6 +706,7 @@ fn render_turn_error_or_truncation(
                         .child(h_flex().flex_shrink_0().items_center().gap_1p5()
                             .children(can_retry.then(|| {
                                 Button::new(("err-retry-btn", msg_id)).outline().xsmall().h(px(24.)).icon(Icon::new(PlayIcon))
+                                    .disabled(env.is_agent_running)
                                     .label(tr(locale, "chat.retryFailedTurn"))
                                     .on_click(move |_, _, cx| { cx.stop_propagation(); app_retry.update(cx, |s, cx| s.retry_failed_turn(msg_id, cx)); })
                             }))
@@ -872,6 +872,7 @@ fn render_assistant_footer(msg: &ChatMessage, has_answer_text: bool, can_continu
     if can_continue_interrupted {
         let (app_cont, cont_id) = (app_state.clone(), msg.id);
         left = left.child(Button::new(("continue-interrupted-btn", msg.id)).ghost().small().h(px(28.)).icon(Icon::new(PlayIcon))
+            .disabled(env.is_agent_running)
             .tooltip(tr(locale, "chat.continueFromError")).on_click(move |_, _, cx| app_cont.update(cx, |s, cx| s.continue_interrupted_turn(cont_id, cx))));
     }
 
